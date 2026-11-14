@@ -1,0 +1,108 @@
+{
+  "models": [
+    {
+      "id": "openai:gpt-4.1",
+      "provider": "openai",
+      "display_name": "GPT-4.1",
+      "family": "gpt-4.1",
+      "capabilities": {"text": 0.95, "coding": 0.93, "reasoning": 0.88, "vision": 0.86, "tool_use": 0.92, "structured_output": 0.95, "long_context": 0.9, "planning": 0.88, "analysis": 0.9, "agentic": 0.88},
+      "context_tokens": 1000000, "max_output_tokens": 32768,
+      "cost_in_per_mtok": 2.0, "cost_out_per_mtok": 8.0, "median_latency_s": 6.0
+    },
+    {
+      "id": "openai:gpt-4.1-mini",
+      "provider": "openai",
+      "display_name": "GPT-4.1 mini",
+      "family": "gpt-4.1",
+      "capabilities": {"text": 0.88, "coding": 0.84, "reasoning": 0.76, "vision": 0.8, "tool_use": 0.85, "structured_output": 0.92, "long_context": 0.88, "planning": 0.78, "analysis": 0.8, "agentic": 0.76},
+      "context_tokens": 1000000, "max_output_tokens": 32768,
+      "cost_in_per_mtok": 0.4, "cost_out_per_mtok": 1.6, "median_latency_s": 3.0
+    },
+    {
+      "id": "openai:o4-mini",
+      "provider": "openai",
+      "display_name": "o4-mini (reasoning)",
+      "family": "o-series",
+      "capabilities": {"text": 0.86, "coding": 0.9, "reasoning": 0.95, "vision": 0.78, "tool_use": 0.82, "structured_output": 0.88, "long_context": 0.85, "planning": 0.93, "analysis": 0.9, "agentic": 0.8},
+      "context_tokens": 200000, "max_output_tokens": 65536,
+      "cost_in_per_mtok": 1.1, "cost_out_per_mtok": 4.4, "median_latency_s": 12.0
+    },
+    {
+      "id": "anthropic:claude-sonnet-4-5",
+      "provider": "anthropic",
+      "display_name": "Claude Sonnet 4.5",
+      "family": "claude-4",
+      "capabilities": {"text": 0.95, "coding": 0.97, "reasoning": 0.92, "vision": 0.9, "tool_use": 0.95, "structured_output": 0.9, "long_context": 0.92, "planning": 0.9, "analysis": 0.92, "agentic": 0.96},
+      "context_tokens": 200000, "max_output_tokens": 64000,
+      "cost_in_per_mtok": 3.0, "cost_out_per_mtok": 15.0, "median_latency_s": 7.0
+    },
+    {
+      "id": "anthropic:claude-haiku-4-5",
+      "provider": "anthropic",
+      "display_name": "Claude Haiku 4.5",
+      "family": "claude-4",
+      "capabilities": {"text": 0.88, "coding": 0.86, "reasoning": 0.78, "vision": 0.82, "tool_use": 0.88, "structured_output": 0.86, "long_context": 0.88, "planning": 0.76, "analysis": 0.8, "agentic": 0.84},
+      "context_tokens": 200000, "max_output_tokens": 32000,
+      "cost_in_per_mtok": 1.0, "cost_out_per_mtok": 5.0, "median_latency_s": 3.0
+    },
+    {
+      "id": "google:gemini-2.5-pro",
+      "provider": "google",
+      "display_name": "Gemini 2.5 Pro",
+      "family": "gemini-2.5",
+      "capabilities": {"text": 0.93, "coding": 0.9, "reasoning": 0.93, "vision": 0.95, "tool_use": 0.88, "structured_output": 0.9, "long_context": 0.97, "planning": 0.9, "analysis": 0.93, "agentic": 0.85},
+      "context_tokens": 1048576, "max_output_tokens": 65536,
+      "cost_in_per_mtok": 1.25, "cost_out_per_mtok": 10.0, "median_latency_s": 8.0
+    },
+    {
+      "id": "google:gemini-2.5-flash",
+      "provider": "google",
+      "display_name": "Gemini 2.5 Flash",
+      "family": "gemini-2.5",
+      "capabilities": {"text": 0.87, "coding": 0.82, "reasoning": 0.8, "vision": 0.9, "tool_use": 0.82, "structured_output": 0.88, "long_context": 0.95, "planning": 0.76, "analysis": 0.84, "agentic": 0.76},
+      "context_tokens": 1048576, "max_output_tokens": 65536,
+      "cost_in_per_mtok": 0.3, "cost_out_per_mtok": 2.5, "median_latency_s": 2.5
+    },
+    {
+      "id": "openai_compat:qwen2.5-coder",
+      "provider": "openai_compat",
+      "display_name": "Qwen2.5 Coder (compatible endpoint)",
+      "family": "qwen",
+      "capabilities": {"text": 0.78, "coding": 0.86, "reasoning": 0.7, "vision": 0.0, "tool_use": 0.7, "structured_output": 0.74, "long_context": 0.7, "planning": 0.66, "analysis": 0.7, "agentic": 0.66},
+      "context_tokens": 128000, "max_output_tokens": 8192,
+      "cost_in_per_mtok": 0.1, "cost_out_per_mtok": 0.3, "median_latency_s": 5.0,
+      "notes": "Any OpenAI-compatible endpoint: vLLM, Groq, Together, OpenRouter."
+    },
+    {
+      "id": "ollama:llama3.1",
+      "provider": "ollama",
+      "display_name": "Llama 3.1 (local / Ollama)",
+      "family": "llama",
+      "capabilities": {"text": 0.74, "coding": 0.68, "reasoning": 0.62, "vision": 0.0, "tool_use": 0.6, "structured_output": 0.62, "long_context": 0.6, "planning": 0.6, "analysis": 0.62, "agentic": 0.55},
+      "context_tokens": 128000, "max_output_tokens": 8192,
+      "cost_in_per_mtok": 0.0, "cost_out_per_mtok": 0.0, "median_latency_s": 9.0,
+      "local": true, "notes": "Zero marginal cost; selected when economy policy is active."
+    },
+    {
+      "id": "ollama:llava",
+      "provider": "ollama",
+      "display_name": "LLaVA (local vision / Ollama)",
+      "family": "llava",
+      "capabilities": {"text": 0.6, "coding": 0.3, "reasoning": 0.5, "vision": 0.72, "tool_use": 0.3, "structured_output": 0.5, "long_context": 0.4, "planning": 0.4, "analysis": 0.6, "agentic": 0.3},
+      "context_tokens": 32000, "max_output_tokens": 4096,
+      "cost_in_per_mtok": 0.0, "cost_out_per_mtok": 0.0, "median_latency_s": 11.0,
+      "local": true
+    },
+    {
+      "id": "helix:deterministic-engine",
+      "provider": "helix_local",
+      "display_name": "Helix Deterministic Engine",
+      "family": "helix",
+      "capabilities": {"text": 0.55, "coding": 0.7, "reasoning": 0.45, "vision": 0.55, "tool_use": 0.6, "structured_output": 1.0, "long_context": 1.0, "planning": 0.65, "analysis": 0.68, "agentic": 0.6},
+      "context_tokens": 2000000, "max_output_tokens": 200000,
+      "cost_in_per_mtok": 0.0, "cost_out_per_mtok": 0.0, "median_latency_s": 0.05,
+      "local": true,
+      "notes": "In-process grammar/CV/synthesis engine. No network, fully deterministic, always available: guarantees the pipeline can always make progress and acts as terminal failover."
+    }
+  ]
+}

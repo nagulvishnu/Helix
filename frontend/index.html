@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Helix — Adaptive Multi-Agent Engineering</title>
+<link rel="stylesheet" href="/static/styles.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>⬡</text></svg>">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">⬡</span>
+    <div class="brand-text"><strong>HELIX</strong><small>adaptive multi-agent engineering</small></div>
+  </div>
+
+  <div class="topbar-center" id="run-ticker">
+    <span class="ticker-idle">No active run</span>
+  </div>
+
+  <div class="topbar-right">
+    <div class="policy-switch" role="group" aria-label="Model routing policy">
+      <button class="policy-btn" data-policy="quality">Quality</button>
+      <button class="policy-btn active" data-policy="balanced">Balanced</button>
+      <button class="policy-btn" data-policy="economy">Economy</button>
+    </div>
+    <button class="btn ghost" id="btn-settings" title="Providers, models and routing">⚙ Providers</button>
+    <button class="btn primary" id="btn-new-run">＋ New build</button>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- ────────────── rail: projects & runs ────────────── -->
+  <aside class="rail" id="rail">
+    <div class="rail-section">
+      <div class="rail-head"><span>Projects</span><button class="icon-btn" id="btn-new-project" title="New project">＋</button></div>
+      <div id="project-list" class="project-list"></div>
+    </div>
+    <div class="rail-section grow">
+      <div class="rail-head"><span>Runs</span><span class="muted tiny" id="run-count"></span></div>
+      <div id="run-list" class="run-list"></div>
+    </div>
+    <div class="rail-foot">
+      <div class="stat-line"><span>Browser</span><span id="cap-browser" class="chip">checking…</span></div>
+      <div class="stat-line"><span>Providers</span><span id="cap-providers" class="chip">—</span></div>
+      <div class="stat-line"><span>Model calls</span><span id="cap-calls" class="chip">0</span></div>
+    </div>
+  </aside>
+
+  <!-- ────────────── centre: pipeline + inspector ────────────── -->
+  <section class="centre">
+    <div class="run-header" id="run-header">
+      <div class="empty-state">
+        <h2>No run selected</h2>
+        <p>Describe the software you want and (optionally) attach a visual reference.
+           Helix will plan it, build it, run it, look at it in a real browser, compare the
+           result with your intent, repair what is wrong, and verify the outcome.</p>
+        <button class="btn primary" id="btn-new-run-2">Start a build</button>
+      </div>
+    </div>
+
+    <div class="pipeline" id="pipeline" hidden></div>
+
+    <div class="inspector">
+      <nav class="tabs" id="tabs" role="tablist">
+        <button class="tab active" data-tab="activity" role="tab">Activity</button>
+        <button class="tab" data-tab="plan" role="tab">Plan &amp; Spec</button>
+        <button class="tab" data-tab="findings" role="tab">Findings</button>
+        <button class="tab" data-tab="files" role="tab">Files &amp; Diffs</button>
+        <button class="tab" data-tab="observation" role="tab">Observation</button>
+        <button class="tab" data-tab="tests" role="tab">Tests</button>
+        <button class="tab" data-tab="models" role="tab">Model routing</button>
+        <button class="tab" data-tab="report" role="tab">Report</button>
+      </nav>
+      <div class="tab-body" id="tab-body"><div class="placeholder">Select or start a run.</div></div>
+    </div>
+  </section>
+
+  <!-- ────────────── right: live evidence ────────────── -->
+  <aside class="evidence">
+    <div class="evidence-head">
+      <div class="seg" role="group" aria-label="Evidence view">
+        <button class="seg-btn active" data-view="preview">Live app</button>
+        <button class="seg-btn" data-view="compare">Reference vs actual</button>
+        <button class="seg-btn" data-view="shots">Screenshots</button>
+      </div>
+      <div class="evidence-actions">
+        <button class="icon-btn" id="btn-reload-preview" title="Reload preview">⟳</button>
+        <button class="icon-btn" id="btn-open-preview" title="Open in a new tab">↗</button>
+      </div>
+    </div>
+    <div class="evidence-body" id="evidence-body">
+      <div class="placeholder">The running application will appear here.</div>
+    </div>
+    <div class="evidence-foot">
+      <div class="quality-bars" id="quality-bars"></div>
+    </div>
+  </aside>
+</main>
+
+<!-- ────────────── new-run dialog ────────────── -->
+<dialog class="modal" id="run-modal">
+  <form method="dialog" id="run-form">
+    <h2>New build</h2>
+    <label class="field">
+      <span>Project</span>
+      <select id="run-project"></select>
+    </label>
+    <label class="field">
+      <span>What should Helix build?</span>
+      <textarea id="run-request" rows="4" placeholder="e.g. Build a dark analytics dashboard with a sidebar, KPI cards, a revenue chart and a recent-activity feed"></textarea>
+    </label>
+    <div class="field">
+      <span>Visual references <small class="muted">(optional — screenshots, mockups)</small></span>
+      <div class="dropzone" id="dropzone">
+        <input type="file" id="run-files" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+        <p>Drop images here or <button type="button" class="link" id="btn-browse">browse</button></p>
+        <div class="thumbs" id="thumbs"></div>
+      </div>
+    </div>
+    <div class="field-row">
+      <label class="field">
+        <span>Mode</span>
+        <select id="run-mode">
+          <option value="autonomous">Autonomous — run to completion</option>
+          <option value="supervised">Supervised — ask me to approve the plan</option>
+        </select>
+      </label>
+      <label class="field narrow">
+        <span>Max iterations</span>
+        <input type="number" id="run-iterations" value="4" min="1" max="10">
+      </label>
+    </div>
+    <div class="modal-actions">
+      <button class="btn ghost" value="cancel">Cancel</button>
+      <button class="btn primary" id="btn-start-run" value="default">Start build</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- ────────────── providers dialog ────────────── -->
+<dialog class="modal wide" id="settings-modal">
+  <div class="modal-head">
+    <h2>Providers &amp; models</h2>
+    <button class="icon-btn" id="btn-close-settings">✕</button>
+  </div>
+  <p class="muted small">
+    Credentials are stored server-side with 0600 permissions and never returned to this page —
+    only a masked fingerprint. Without any credentials Helix runs on its built-in deterministic
+    engine, which is also the final fallback in every failover chain.
+  </p>
+  <div id="provider-editor" class="provider-editor"></div>
+  <h3>Catalogue &amp; health</h3>
+  <div id="model-table" class="model-table"></div>
+  <h3>Routing simulator</h3>
+  <p class="muted small">Pick a capability profile and see exactly which model would win, and why.</p>
+  <div class="sim" id="sim-controls"></div>
+  <div id="sim-result" class="sim-result"></div>
+</dialog>
+
+<!-- sign-in: shown only when the server answers 401 (token / OIDC deployments) -->
+<dialog class="modal" id="auth-modal">
+  <form method="dialog" id="auth-form">
+    <h2>Sign in</h2>
+    <p class="muted small">
+      This Helix server requires authentication. Paste an API token (or an access token from
+      your identity provider). It is kept in this page's memory only &mdash; never in browser
+      storage or a cookie &mdash; so it is forgotten when you close the tab.
+    </p>
+    <label class="field">
+      <span>Access token</span>
+      <input type="password" id="auth-token" autocomplete="off" spellcheck="false"
+             placeholder="hlx_..." aria-describedby="auth-error">
+    </label>
+    <p id="auth-error" class="small" role="alert" style="color:var(--danger);min-height:1.2em"></p>
+    <div class="modal-actions">
+      <button class="btn primary" id="btn-auth-submit" value="default">Sign in</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toasts" class="toasts" aria-live="polite"></div>
+
+<script src="/static/js/api.js"></script>
+<script src="/static/js/ui.js"></script>
+<script src="/static/js/views.js"></script>
+<script src="/static/js/app.js"></script>
+</body>
+</html>

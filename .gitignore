@@ -1,0 +1,30 @@
+# Runtime state: the SQLite database, artifacts and generated projects are
+# machine-local, not source.
+data/
+workspaces/
+
+# Credentials must never be committed.
+.env
+.dev.vars
+secrets.json
+user_secrets.json
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+
+# Tooling output (regenerate, do not commit)
+pr.json
+pyright_out.json
+.coverage
+htmlcov/
+
+# OS noise
+.DS_Store
+Thumbs.db
