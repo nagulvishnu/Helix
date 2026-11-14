@@ -185,6 +185,12 @@ def h_synthesize(payload: dict[str, Any]) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 # Repair planning: findings → concrete, reversible edits
 # --------------------------------------------------------------------------- #
+#: Applied on a second attempt. Later rules with equal specificity win, so
+#: this does not need !important: append_css_rule puts it at the end.
+_DENSITY_SECOND_PASS = (".main > *, .content > *, .card, .panel, section { margin-block: 4px; }\n"
+                       ".card, .panel, section { padding-block: 8px; }\n"
+                       "body { line-height: 1.35; }")
+
 _DENSITY_RULES: dict[str, str] = {
     "top": (".topbar, .navbar, header { padding-block: 8px; }\n"
             ".main, .content { margin-top: 6px; }\n"
@@ -299,10 +305,18 @@ def h_repair(payload: dict[str, Any]) -> dict[str, Any]:
             # rather than marking the finding unrepairable.
             ev = f.get("evidence", {}) or {}
             band = _diverging_band(ev.get("cells") or [])
-            edits.append({"op": "css_rule", "tag": f"layout-{fid}",
-                          "rule": _DENSITY_RULES[band], "finding_id": fid})
+            # The tag carries the attempt count: repair rules are idempotent by
+            # tag, so a fixed tag would make the second attempt a silent no-op
+            # and burn iterations without changing the page.
+            attempts = int(f.get("attempts") or 0)
+            rule = _DENSITY_RULES[band]
+            if attempts:
+                rule = rule + "\n" + _DENSITY_SECOND_PASS
+            edits.append({"op": "css_rule", "tag": f"layout-{fid}-{attempts}",
+                          "rule": rule, "finding_id": fid})
             rationale.append(f"Tighten the {band} band's vertical rhythm to match "
-                             f"the reference density.")
+                             f"the reference density"
+                             + (" (second pass: further compaction)." if attempts else "."))
             handled.append(fid)
         elif kind == "console_error":
             edits.append({"op": "harden_js", "detail": f.get("detail", ""), "finding_id": fid})

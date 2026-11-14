@@ -248,5 +248,15 @@ def test_page_level_layout_divergence_produces_a_repair_edit():
     assert out["edits"], "a blocking finding must yield an edit"
     edit = out["edits"][0]
     assert edit["op"] == "css_rule"
-    assert edit["tag"] == "layout-f1"
+    assert edit["tag"] == "layout-f1-0"
     assert "margin-block" in edit["rule"] or "padding-block" in edit["rule"]
+
+    # A second attempt must produce a *different* rule, or the idempotent
+    # tag makes the retry a no-op that burns an iteration.
+    retry = h_repair({"findings": [{
+        "id": "f1", "kind": "layout_mismatch", "severity": "blocker", "component": None,
+        "attempts": 1,
+        "evidence": {"cells": [[0.01, 0.07, 0.05], [0.09, -0.01, 0.01], [0.19, 0.52, 0.38]]}}],
+        "spec": {}, "reference": {}})
+    assert retry["edits"][0]["tag"] == "layout-f1-1"
+    assert retry["edits"][0]["rule"] != edit["rule"]
