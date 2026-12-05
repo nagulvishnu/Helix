@@ -21,7 +21,6 @@ dist/
 
 # Local dependencies and submission documents (not source)
 node_modules/
-project-guide-submission/
 
 # Tooling output (regenerate, do not commit)
 test-results/
