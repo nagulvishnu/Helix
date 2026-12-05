@@ -10,6 +10,8 @@ from typing import Any
 
 import httpx
 
+from .. import netguard
+
 from ...schemas import ModelCard
 from ...secrets import secrets
 from ..base import ErrorKind, LLMRequest, LLMResponse, ProviderAdapter, ProviderError
@@ -100,18 +102,21 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             headers["Authorization"] = f"Bearer {key}"
         started = time.time()
         try:
-            with httpx.Client(timeout=request.timeout_s) as client:
+            with netguard.client(request.timeout_s, guarded=secrets.base_url_is_user_supplied(self.name, user_id)) as client:
                 r = client.post(f"{self.base_url(user_id)}/chat/completions", json=body,
                                 headers=headers)
             if r.status_code >= 400:
                 raise ProviderError(map_status(r.status_code, r.text),
-                                    f"{self.name} HTTP {r.status_code}: {r.text[:300]}",
+                                    f"{self.name} HTTP {r.status_code}: {netguard.safe_error_detail(r)}",
                                     self.name, model.id, r.status_code)
             data = r.json()
         except ProviderError:
             raise
         except httpx.TimeoutException as exc:
             raise ProviderError(ErrorKind.TIMEOUT, f"{self.name} timeout: {exc}", self.name, model.id)
+        except netguard.UnsafeDestination:
+            raise ProviderError(ErrorKind.NETWORK, f"{self.name}: base URL resolves to a "
+                                "non-public address; request refused", self.name, model.id)
         except httpx.HTTPError as exc:
             raise ProviderError(ErrorKind.NETWORK, f"{self.name} network error: {exc}", self.name, model.id)
         except Exception as exc:  # malformed JSON etc.
@@ -154,7 +159,8 @@ class GenericCompatibleAdapter(OpenAICompatibleAdapter):
         if self.api_key(user_id):
             return True
         try:
-            with httpx.Client(timeout=1.0) as client:
+            with netguard.client(1.0, guarded=secrets.base_url_is_user_supplied(
+                    self.name, user_id)) as client:
                 res = client.get(self.base_url(user_id) + "/models")
                 return res.status_code < 500
         except Exception:
@@ -171,7 +177,8 @@ class OllamaAdapter(OpenAICompatibleAdapter):
 
     def available(self, user_id: str | None = None) -> bool:
         try:
-            with httpx.Client(timeout=1.5) as client:
+            with netguard.client(1.5, guarded=secrets.base_url_is_user_supplied(
+                    self.name, user_id)) as client:
                 return client.get(self.base_url(user_id).replace("/v1", "")
                                   + "/api/tags").status_code == 200
         except Exception:

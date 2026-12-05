@@ -25,9 +25,19 @@ const API = (() => {
     const res = await fetch(path, Object.assign({}, opts, { headers }));
     if (!res.ok) {
       let detail = res.statusText;
-      try { const j = await res.json(); detail = j.detail || j.message || JSON.stringify(j); } catch (_) {}
+      let body = null;
+      try {
+        body = await res.json();
+        const d = body && body.detail;
+        // Structured errors carry {error, message}; FastAPI's carry {detail}.
+        detail = (d && typeof d === 'object' ? (d.message || d.error || JSON.stringify(d)) : d)
+          || body.message || JSON.stringify(body);
+      } catch (_) {}
       const err = new Error(`${res.status} ${detail}`);
       err.status = res.status;
+      err.body = body;
+      err.code = body ? (body.error || (body.detail && body.detail.error) || null) : null;
+      err.detail = detail;
       // Structured, actionable signals: a 401 means "supply a credential",
       // a 429 carries the server's own back-off hint.
       if (res.status === 429) {
@@ -153,7 +163,9 @@ const API = (() => {
     rejectDiff:   (id, body) => json(`/api/projects/${id}/ai/diff/reject`, body),
 
     /* ── Integrated terminal ── */
+    terminalStatus: () => req('/api/terminal/status'),
     terminalExec: (id, body) => json(`/api/projects/${id}/terminal/exec`, body),
+    listDiffs:    (id) => req(`/api/projects/${id}/ai/diff`),
     terminalStop: (id, body) => json(`/api/projects/${id}/terminal/stop`, body || {}),
 
     /* ── SSE / preview ticket helpers ── */

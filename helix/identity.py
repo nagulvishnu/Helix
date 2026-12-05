@@ -232,6 +232,12 @@ class TokenStore:
         self._load()
         return sorted(self._tokens.values(), key=lambda t: t.created_at)
 
+    def get(self, token_id: str) -> StoredToken | None:
+        """The stored record for ``token_id`` (no secret involved), or None."""
+        self._load()
+        with self._lock:
+            return self._tokens.get(token_id)
+
     def revoke(self, token_id: str) -> bool:
         self._load()
         with self._lock:

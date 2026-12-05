@@ -6,6 +6,8 @@ httpx>=0.27
 python-multipart>=0.0.9
 numpy>=1.26
 pillow>=10.3
+# Encryption at rest for provider credentials (helix/secretbox.py)
+cryptography>=42
 
 # Real browser observation (screenshots, DOM geometry, console, a11y)
 playwright>=1.44

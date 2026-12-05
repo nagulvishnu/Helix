@@ -21,6 +21,7 @@ import asyncio
 import json
 import os
 import re
+import threading
 import time
 import uuid
 import difflib
@@ -32,6 +33,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Upload
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse, PlainTextResponse,
                                Response, StreamingResponse)
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
 
 from .. import store
 from ..agents import registry
@@ -56,10 +58,12 @@ from ..schemas import (Capability, CapabilityRequest, Conversation, Conversation
                        Project, RunState)
 from ..secrets import PRINCIPAL_SCOPE, SecretScopeError, secrets
 from .. import tickets
+from ..secretbox import SecretStoreError
 from ..streaming import EventAccess
 from .limits import BodyLimitMiddleware
 from ..synthesis.blueprint import slugify
-from ..workspace.fs import Workspace, WorkspaceError
+from ..workspace.fs import (MAX_TREE_ENTRIES, FileTooLarge, SensitivePath, Workspace,
+                            WorkspaceError, sha256_bytes)
 
 def docs_enabled(cfg=settings) -> bool:
     """Interactive API docs describe the whole attack surface: development only."""
@@ -214,8 +218,64 @@ CurrentPrincipal = Depends(authenticate)
 # --------------------------------------------------------------------------- #
 # request pipeline
 # --------------------------------------------------------------------------- #
+def host_guard_active(cfg=None) -> bool:
+    """Host validation is mandatory in local mode and whenever hosts are configured.
+
+    Local mode turns any request that reaches the loopback socket into the
+    operator, so a DNS-rebinding page (Host: attacker.example) must be refused.
+    Token/OIDC deployments are not exposed that way (a rebinding page has no
+    bearer token) but get the same check once HELIX_ALLOWED_HOSTS is set.
+    """
+    cfg = cfg or settings
+    return cfg.auth.mode == "local" or bool(cfg.allowed_hosts)
+
+
+_UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def origin_permitted(request: Request, cfg=None) -> bool:
+    """CSRF guard for state-changing API calls (BUG-022).
+
+    Browsers attach ``Origin`` (and ``Sec-Fetch-Site``) to cross-site writes,
+    including the "simple" multipart form posts that CORS does not preflight.
+    A write is accepted when it carries no browser cross-site signal, or when
+    its Origin is this very host (or an explicitly configured origin). The
+    opaque ``null`` origin — used by the sandboxed preview iframe — is refused.
+    """
+    cfg = cfg or settings
+    if request.method not in _UNSAFE_METHODS:
+        return True
+    origin = (request.headers.get("origin") or "").strip().lower().rstrip("/")
+    fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if not origin:
+        return fetch_site not in ("cross-site", "same-site")
+    if origin == "null":
+        return False
+    if origin in cfg.allowed_origins:
+        return True
+    from urllib.parse import urlparse
+    try:
+        netloc = urlparse(origin).netloc
+    except ValueError:
+        return False
+    return bool(netloc) and netloc == (request.headers.get("host") or "").strip().lower()
+
+
 @app.middleware("http")
 async def _request_context(request: Request, call_next):  # type: ignore[no-untyped-def]
+    # Anti DNS-rebinding and CSRF run before authentication, on every route
+    # (API, SSE, preview and static), so a foreign site can neither read nor
+    # change anything even though local mode needs no credential.
+    if host_guard_active() and not settings.host_allowed(request.headers.get("host", "")):
+        counters.incr("http.host_rejected")
+        return JSONResponse(status_code=421, content={
+            "error": "misdirected_request",
+            "message": "this server does not answer for that Host name"})
+    if request.url.path.startswith("/api/") and not origin_permitted(request):
+        counters.incr("http.origin_rejected")
+        return JSONResponse(status_code=403, content={
+            "error": "cross_origin_rejected",
+            "message": "cross-origin state-changing requests are not accepted"})
     request_id = _safe_request_id(request.headers.get("x-request-id"))
     started = time.time()
     path = str(request.url.path)
@@ -262,6 +322,13 @@ async def _request_context(request: Request, call_next):  # type: ignore[no-unty
         counters.incr("ratelimit.api")
         response = JSONResponse(status_code=status, content=exc.decision.body(),
                                 headers=exc.decision.headers())
+    except SecretStoreError as exc:
+        # The credential store exists but cannot be decrypted. It is left
+        # untouched; the message names the file, never any secret material.
+        status = 503
+        response = JSONResponse(status_code=status,
+                                content={"error": "credential_store_unavailable",
+                                         "message": str(exc)})
     finally:
         duration_ms = int((time.time() - started) * 1000)
         if response is None:
@@ -366,7 +433,27 @@ def _run_or_404(request: Request, run_id: str) -> RunState:
     # lookups (e.g. answer_checkpoint, rollback) find them after a restart
     # or when the run was not active in this process.
     orchestrator.runs[run_id] = run
+    _bound_run_cache(keep=run_id)
     return run
+
+
+#: Finished runs loaded on demand are cached, but not forever (BUG-032).
+_RUN_CACHE_MAX = 256
+
+
+def _bound_run_cache(keep: str) -> None:
+    """Evict the oldest *finished* runs beyond the cap; active runs are never evicted.
+
+    Evicted runs remain in the database and are reloaded by the next lookup.
+    """
+    runs = orchestrator.runs
+    if len(runs) <= _RUN_CACHE_MAX:
+        return
+    finished = [rid for rid, r in list(runs.items())
+                if rid != keep and rid not in orchestrator.contexts
+                and orchestrator._is_terminal(r)]
+    for rid in finished[:len(runs) - _RUN_CACHE_MAX]:
+        runs.pop(rid, None)
 
 
 def _project_or_404(request: Request, project_id: str) -> Project:
@@ -454,7 +541,9 @@ async def health(request: Request) -> dict[str, Any]:
         "routing_policy": model_router.policy,
         "budgets": settings.budgets.__dict__,
         "projects": len(store.list_projects(p.id if not p.is_admin else None)),
-        "active_runs": [r for r, t in orchestrator.tasks.items() if not t.done()],
+        # Only the caller's own runs: run ids of other tenants are not public (BUG-034).
+        "active_runs": [r for r, t in orchestrator.tasks.items() if not t.done()
+                        and (p.is_admin or ownership.owner_of(ResourceKind.RUN, r) == p.id)],
         "capabilities": capabilities(),
         "limits": public_detail(),
     }
@@ -686,8 +775,22 @@ async def mint_credential(request: Request, payload: dict[str, Any]) -> dict[str
     target = str(payload.get("user_id") or p.id)
     if target != p.id and not p.is_admin:
         raise PermissionDenied("cannot mint a credential for another user")
-    plaintext, rec = token_store.mint(target, label=str(payload.get("label", "")),
-                                       roles=tuple(payload.get("roles") or ()))
+    raw_roles = payload.get("roles") or []
+    if not isinstance(raw_roles, list) or not all(isinstance(r, str) for r in raw_roles):
+        raise HTTPException(422, "roles must be a list of role names")
+    roles = tuple(dict.fromkeys(r.strip().lower() for r in raw_roles if r.strip()))
+    # Roles must be known, and nobody may mint more than they hold: only an
+    # administrator can issue an administrator credential (BUG-006).
+    from ..authz import ROLE_GRANTS
+    unknown = [r for r in roles if r not in ROLE_GRANTS]
+    if unknown:
+        raise HTTPException(422, f"unknown role(s): {', '.join(unknown)}")
+    if not p.is_admin and not set(roles) <= set(p.roles):
+        raise PermissionDenied("cannot mint a credential with roles you do not hold")
+    if "admin" in roles and not p.is_admin:
+        raise PermissionDenied("only an administrator can mint an administrator credential")
+    plaintext, rec = token_store.mint(target, label=str(payload.get("label", ""))[:120],
+                                       roles=roles)
     bus.publish("credential.minted", None, token_id=rec.id, user_id=target,
                 roles=list(rec.roles))
     return {"token": plaintext, **rec.public()}
@@ -741,15 +844,37 @@ async def create_project(request: Request, payload: dict[str, Any]) -> dict[str,
     _charge(request, "project_create")
     p = principal_of(request)
     authorizer.check_platform(p, Permission.PROJECT_CREATE)
-    name = (payload.get("name") or "Untitled project").strip()[:80]
+    name = str(payload.get("name") or "Untitled project").strip()[:80] or "Untitled project"
     slug = slugify(name)
     root = WORKSPACES_DIR / slug
-    suffix = 1
-    while root.exists() and any(root.iterdir()) and not payload.get("adopt"):
-        suffix += 1
-        root = WORKSPACES_DIR / f"{slug}-{suffix}"
+    want_adopt = bool(payload.get("adopt"))
+
+    def claimed_by_project(path: Path) -> Project | None:
+        resolved = path.resolve()
+        for existing in store.list_projects(None):
+            try:
+                if Path(existing.root).resolve() == resolved:
+                    return existing
+            except OSError:
+                continue
+        return None
+
+    if want_adopt:
+        # Adoption maps a project onto an *existing, unclaimed* directory. A
+        # directory already registered to any project is never adopted — not
+        # even by its own owner (that would alias two projects onto one tree),
+        # so one tenant can never take over another's workspace (BUG-005).
+        owner_project = claimed_by_project(root) if root.exists() else None
+        if owner_project is not None:
+            raise HTTPException(409, "that workspace already belongs to a project and "
+                                     "cannot be adopted")
+    else:
+        suffix = 1
+        while (root.exists() and any(root.iterdir())) or claimed_by_project(root) is not None:
+            suffix += 1
+            root = WORKSPACES_DIR / f"{slug}-{suffix}"
     root.mkdir(parents=True, exist_ok=True)
-    adopted = bool(payload.get("adopt")) and any(root.iterdir())
+    adopted = want_adopt and any(root.iterdir())
     project = Project(name=name, slug=root.name, root=str(root),
                       description=payload.get("description", ""),
                       adopted=adopted, owner_id=p.id,
@@ -760,7 +885,11 @@ async def create_project(request: Request, payload: dict[str, Any]) -> dict[str,
     ownership.set_owner(ResourceKind.PROJECT, project.id, p.id)
     checkpoint_manager.mark_ownership(project.id, project.helix_owned)
     bus.publish("project.created", None, project=project.model_dump(mode="json"),
-                user_id=p.id)
+                user_id=p.id, adopted=adopted)
+    if adopted:
+        # Ownership transitions are explicit and auditable.
+        bus.publish("project.adopted", None, project_id=project.id, user_id=p.id,
+                    slug=project.slug)
     return project.model_dump(mode="json")
 
 
@@ -768,14 +897,21 @@ async def create_project(request: Request, payload: dict[str, Any]) -> dict[str,
 async def get_project(request: Request, project_id: str) -> dict[str, Any]:
     _charge(request)
     project = _project_or_404(request, project_id)
-    # Workspace construction shells out (git init); keep it off the loop.
-    ws = await asyncio.to_thread(Workspace, project.root)
-    tree, stats = await asyncio.to_thread(lambda: (ws.tree(), ws.stats()))
+    # Reading a project has no side effects (no git init, no folders: BUG-020)
+    # and its filesystem/git work runs off the event loop (BUG-014).
+    def _read() -> tuple:
+        try:
+            ws = _ws_reader(project)
+            tree, stats = ws.tree(), ws.stats()
+        except (WorkspaceError, OSError):
+            tree, stats = [], {}
+        return tree, stats, checkpoint_manager.status(project.root)
+    tree, stats, ckpt_status = await asyncio.to_thread(_read)
     app_proc = runtime_manager.get(project.id)
     return {**project.model_dump(mode="json"), "files": tree,
             "stats": stats, "runs": store.list_runs(project.id, limit=25),
             "running": bool(app_proc and app_proc.alive()),
-            "checkpoints": checkpoint_manager.status(project.root),
+            "checkpoints": ckpt_status,
             "preview": f"/preview/{project.id}/" if app_proc and app_proc.alive() else None}
 
 
@@ -783,15 +919,15 @@ async def get_project(request: Request, project_id: str) -> dict[str, Any]:
 async def rename_project(request: Request, project_id: str,
                          payload: dict[str, str]) -> dict[str, Any]:
     _charge(request)
-    project = _project_or_404(request, project_id)
+    project = _project_access(request, project_id, Permission.PROJECT_UPDATE)
     name = str(payload.get("name") or "").strip()[:80]
     if not name:
         raise HTTPException(400, "name is required")
     project.name = name
     project.updated_at = time.time()
     store.save_project(project)
-    bus.publish("project.renamed", None, project_id=project.id, name=name,
-                user_id=principal_of(request).id)
+    _publish_project_event("project.renamed", project.id, name=name,
+                           user_id=principal_of(request).id)
     return project.model_dump(mode="json")
 
 
@@ -843,31 +979,124 @@ async def delete_project(request: Request, project_id: str,
     return {"deleted": project_id, "files_purged": purge_root is not None}
 
 
-@app.get("/api/projects/{project_id}/file")
-async def read_file(request: Request, project_id: str, path: str) -> dict[str, Any]:
-    from ..authz import authorizer
-    _charge(request)
+# ── IDE helpers ─────────────────────────────────────────────────────────── #
+# Every IDE endpoint below follows the same rules:
+#   * ownership AND role are checked on the backend (never trust the client);
+#   * reads use a side-effect-free Workspace (no mkdir, no ``git init``);
+#   * filesystem and model work runs off the event loop (``to_thread``);
+#   * request bodies are validated by Pydantic (422, never a 500);
+#   * error bodies carry no exception text from the server internals.
+
+class _FileWrite(BaseModel):
+    path: str = Field("", max_length=1024)
+    content: str = Field("", max_length=8_000_000)
+    by: str = Field("editor", max_length=40)
+    iteration: int = Field(0, ge=0, le=100_000)
+    #: Optimistic concurrency: the sha256 the editor loaded. When present and
+    #: the file changed since (agent edit, other tab), the save is refused (409).
+    expected_sha256: str | None = Field(None, max_length=64)
+
+
+class _PathOp(BaseModel):
+    path: str = Field("", max_length=1024)
+    by: str = Field("editor", max_length=40)
+    iteration: int = Field(0, ge=0, le=100_000)
+    recursive: bool = False
+
+
+class _MoveOp(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+    src: str = Field("", alias="from", max_length=1024)
+    to: str = Field("", max_length=1024)
+    by: str = Field("editor", max_length=40)
+    iteration: int = Field(0, ge=0, le=100_000)
+    overwrite: bool = False
+
+
+def _project_access(request: Request, project_id: str, permission: Permission) -> Project:
+    """Ownership + role gate for project-scoped IDE operations (404 when denied)."""
     project = _project_or_404(request, project_id)
     chain = _resource(ResourceKind.PROJECT, project_id)
-    authorizer.check_owned(principal_of(request), Permission.WORKSPACE_READ,
+    authorizer.check_owned(principal_of(request), permission,
                            chain.as_resource() if chain else None)
-    # Read-side guard: never serve secrets, keys, or helix backups through
-    # the API even though they live inside the jail.
-    _DENIED_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".env")
-    _DENIED_NAMES = (".env", "id_rsa", "id_ed25519", "secrets.json")
-    _DENIED_PARTS = (".git", ".helix")
-    low = path.replace("\\", "/").lower()
-    if (any(low.endswith(s) for s in _DENIED_SUFFIXES)
-            or low.split("/")[-1] in _DENIED_NAMES
-            or any(part in _DENIED_PARTS for part in low.split("/"))):
-        raise HTTPException(403, "file is not readable via the API")
-    ws = Workspace(project.root)
+    return project
+
+
+def _ws_reader(project: Project) -> Workspace:
+    return Workspace(project.root, init_git=False, create=False)
+
+
+def _ws_writer(project: Project) -> Workspace:
+    # Git is initialised only for Helix-owned workspaces: an adopted user repo
+    # is never silently turned into (or re-configured as) a git repository.
+    return Workspace(project.root, init_git=bool(project.helix_owned))
+
+
+def _ws_http_error(exc: Exception) -> HTTPException:
+    """Map workspace failures to precise status codes without leaking internals."""
+    if isinstance(exc, SensitivePath):
+        return HTTPException(403, "file is not readable or writable via the API")
+    if isinstance(exc, FileTooLarge):
+        return HTTPException(413, str(exc))
+    if isinstance(exc, FileExistsError):
+        return HTTPException(409, str(exc))
+    if isinstance(exc, (FileNotFoundError,)):
+        return HTTPException(404, "file not found")
+    if isinstance(exc, WorkspaceError):
+        msg = str(exc)
+        low = msg.lower()
+        if "not found" in low or "missing" in low or "not a file" in low:
+            return HTTPException(404, msg)
+        return HTTPException(400, msg)
+    if isinstance(exc, PermissionError):
+        return HTTPException(403, "the operating system refused access to that file")
+    if isinstance(exc, IsADirectoryError):
+        return HTTPException(400, "path is a directory")
+    return HTTPException(500, "file operation failed")
+
+
+def _publish_project_event(kind: str, project_id: str, **payload: Any) -> None:
+    # run_id=None + project_id in the payload: visible to the project's owner.
+    bus.publish(kind, None, project_id=project_id, **payload)
+
+
+def _clean_rel(path: str) -> str:
+    """Normalise an API path to project-relative form; refuse absolute paths.
+
+    An absolute path (``/etc/passwd``, ``C:/x``, ``//host/share``) is never
+    re-rooted into the project silently: the caller meant something outside
+    it, so the request is refused (canonical containment is then enforced by
+    ``Workspace.resolve`` on the resolved path).
+    """
+    rel = str(path or "").strip().replace("\\", "/")
+    if rel.startswith("/") or re.match(r"^[A-Za-z]:", rel):
+        raise HTTPException(400, "path must be relative to the project root")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    return rel
+
+
+@app.get("/api/projects/{project_id}/file")
+async def read_file(request: Request, project_id: str, path: str) -> dict[str, Any]:
+    """Authoritative read for the editor.
+
+    Returns the *complete* text with its sha256, or — for binary and oversized
+    files — a description with ``editable: false`` and no content. A file is
+    never silently truncated (BUG-007/008). Secret-bearing files are refused on
+    the resolved path, so a symlink cannot reach them (BUG-018).
+    """
+    _charge(request)
+    project = _project_access(request, project_id, Permission.WORKSPACE_READ)
+    rel = _clean_rel(path)
+
+    def work() -> dict[str, Any]:
+        return _ws_reader(project).read_document(rel)
     try:
-        return {"path": path, "content": ws.read(path)}
-    except WorkspaceError:
+        return await asyncio.to_thread(work)
+    except SensitivePath:
+        raise HTTPException(403, "file is not readable via the API")
+    except (WorkspaceError, OSError):
         # Uniform 404: an unreadable path and an absent one are the same answer.
-        raise HTTPException(404, "file not found")
-    except Exception:
         raise HTTPException(404, "file not found")
 
 
@@ -875,439 +1104,654 @@ async def read_file(request: Request, project_id: str, path: str) -> dict[str, A
 
 @app.get("/api/projects/{project_id}/files")
 async def list_files(request: Request, project_id: str) -> dict[str, Any]:
-    """List the project's file tree (safe, jail-enforced)."""
-    from ..authz import authorizer
+    """List the project's file tree (jail-enforced, bounded, no side effects)."""
     _charge(request)
-    project = _project_or_404(request, project_id)
-    chain = _resource(ResourceKind.PROJECT, project_id)
-    authorizer.check_owned(principal_of(request), Permission.WORKSPACE_READ,
-                           chain.as_resource() if chain else None)
-    ws = Workspace(project.root)
-    return {"project_id": project_id, "root": str(ws.root), "files": ws.tree()}
+    project = _project_access(request, project_id, Permission.WORKSPACE_READ)
+
+    def work() -> dict[str, Any]:
+        ws = _ws_reader(project)
+        files = ws.tree()
+        return {"project_id": project_id, "root": project.slug, "files": files,
+                "dirs": ws.dirs(), "truncated": len(files) >= MAX_TREE_ENTRIES,
+                "limit": MAX_TREE_ENTRIES}
+    try:
+        return await asyncio.to_thread(work)
+    except WorkspaceError:
+        return {"project_id": project_id, "root": project.slug, "files": [], "dirs": [],
+                "truncated": False, "limit": MAX_TREE_ENTRIES}
 
 
 # ── IDE workspace file write / create / update ─────────────────────────── #
 
 @app.post("/api/projects/{project_id}/file")
-async def write_file(request: Request, project_id: str,
-                     payload: dict[str, Any]) -> dict[str, Any]:
-    """Create or update a project file. Body: { path, content, by?, iteration? }"""
-    from ..authz import authorizer
+async def write_file(request: Request, project_id: str, payload: _FileWrite) -> dict[str, Any]:
+    """Create or update a text file. Body: { path, content, by?, iteration?, expected_sha256? }"""
     _charge(request)
-    project = _project_or_404(request, project_id)
-    chain = _resource(ResourceKind.PROJECT, project_id)
-    authorizer.check_owned(principal_of(request), Permission.WORKSPACE_WRITE,
-                           chain.as_resource() if chain else None)
-    rel = str(payload.get("path", "")).strip()
-    content = payload.get("content", "")
-    by = str(payload.get("by", "editor"))
-    iteration = int(payload.get("iteration", 0))
+    project = _project_access(request, project_id, Permission.WORKSPACE_WRITE)
+    rel = _clean_rel(payload.path)
     if not rel:
         raise HTTPException(400, "path is required")
-    ws = Workspace(project.root)
+
+    def work() -> dict[str, Any]:
+        ws = _ws_writer(project)
+        with _project_file_lock(project_id):
+            if payload.expected_sha256 is not None:
+                current = None
+                if ws.exists(rel):
+                    current = sha256_bytes(ws.resolve(rel).read_bytes())
+                if current != (payload.expected_sha256 or None):
+                    raise FileExistsError(
+                        f"{rel} changed since it was opened; reload it before saving")
+            change = ws.write(rel, payload.content, by=payload.by, iteration=payload.iteration)
+            digest = sha256_bytes(payload.content.encode("utf-8"))
+        return {"ok": True, "change": change.model_dump(mode="json"), "sha256": digest}
     try:
-        change = ws.write(rel, content, by=by, iteration=iteration)
-        bus.publish("file.changed", project_id,
-                    path=rel, action=change.action, by=by, iteration=iteration)
-        return {"ok": True, "change": change.model_dump(mode="json")}
-    except WorkspaceError as exc:
-        raise HTTPException(400, str(exc))
+        result = await asyncio.to_thread(work)
+    except (WorkspaceError, OSError) as exc:
+        raise _ws_http_error(exc)
+    _publish_project_event("file.changed", project_id, path=rel,
+                           action=result["change"]["action"], by=payload.by,
+                           iteration=payload.iteration)
+    return result
 
 
 # ── IDE workspace file delete ──────────────────────────────────────────── #
 
 @app.delete("/api/projects/{project_id}/file")
-async def delete_file(request: Request, project_id: str,
-                      payload: dict[str, Any]) -> dict[str, Any]:
-    """Delete a project file. Body: { path, by?, iteration? }"""
-    from ..authz import authorizer
+async def delete_file(request: Request, project_id: str, payload: _PathOp) -> dict[str, Any]:
+    """Delete a file (or, with ``recursive``, a folder). A backup is kept for files."""
     _charge(request)
-    project = _project_or_404(request, project_id)
-    chain = _resource(ResourceKind.PROJECT, project_id)
-    authorizer.check_owned(principal_of(request), Permission.WORKSPACE_WRITE,
-                           chain.as_resource() if chain else None)
-    rel = str(payload.get("path", "")).strip()
-    by = str(payload.get("by", "editor"))
-    iteration = int(payload.get("iteration", 0))
+    project = _project_access(request, project_id, Permission.WORKSPACE_WRITE)
+    rel = _clean_rel(payload.path)
     if not rel:
         raise HTTPException(400, "path is required")
-    ws = Workspace(project.root)
+
+    def work():
+        with _project_file_lock(project_id):
+            return _ws_writer(project).delete(rel, by=payload.by, iteration=payload.iteration,
+                                              recursive=payload.recursive)
     try:
-        change = ws.delete(rel, by=by, iteration=iteration)
-        bus.publish("file.changed", project_id,
-                    path=rel, action="delete", by=by, iteration=iteration)
-        return {"ok": True, "change": change.model_dump(mode="json")}
-    except WorkspaceError as exc:
-        raise HTTPException(404 if "missing" in str(exc).lower() else 400, str(exc))
+        change = await asyncio.to_thread(work)
+    except (WorkspaceError, OSError) as exc:
+        raise _ws_http_error(exc)
+    _publish_project_event("file.changed", project_id, path=rel, action="delete",
+                           by=payload.by, iteration=payload.iteration)
+    return {"ok": True, "change": change.model_dump(mode="json")}
 
 
 # ── IDE workspace file rename / move ───────────────────────────────────── #
 
 @app.post("/api/projects/{project_id}/file/rename")
-async def rename_file(request: Request, project_id: str,
-                      payload: dict[str, Any]) -> dict[str, Any]:
-    """Rename or move a project file. Body: { from, to, by?, iteration? }"""
-    from ..authz import authorizer
+async def rename_file(request: Request, project_id: str, payload: _MoveOp) -> dict[str, Any]:
+    """Rename or move a file/folder with ``os.replace`` (byte-exact, BUG-007/008/009).
+
+    Renaming to the same path is a no-op; an existing destination is refused
+    with 409 unless ``overwrite`` is set.
+    """
     _charge(request)
-    project = _project_or_404(request, project_id)
-    chain = _resource(ResourceKind.PROJECT, project_id)
-    authorizer.check_owned(principal_of(request), Permission.WORKSPACE_WRITE,
-                           chain.as_resource() if chain else None)
-    src = str(payload.get("from", "")).strip()
-    dst = str(payload.get("to", "")).strip()
-    by = str(payload.get("by", "editor"))
-    iteration = int(payload.get("iteration", 0))
+    project = _project_access(request, project_id, Permission.WORKSPACE_WRITE)
+    src, dst = _clean_rel(payload.src), _clean_rel(payload.to)
     if not src or not dst:
         raise HTTPException(400, "from and to are required")
-    ws = Workspace(project.root)
+
+    def work() -> dict[str, Any]:
+        with _project_file_lock(project_id):
+            return _ws_writer(project).move(src, dst, by=payload.by,
+                                            iteration=payload.iteration,
+                                            overwrite=payload.overwrite)
     try:
-        if not ws.exists(src):
-            raise WorkspaceError(f"source not found: {src}")
-        content = ws.read(src)
-        ws.write(dst, content, by=by, iteration=iteration)
-        ws.delete(src, by=by, iteration=iteration)
-        bus.publish("file.changed", project_id,
-                    path=dst, action="rename", by=by, iteration=iteration,
-                    from_path=src)
-        return {"ok": True, "from": src, "to": dst}
-    except WorkspaceError as exc:
-        raise HTTPException(404 if "not found" in str(exc).lower() else 400, str(exc))
+        result = await asyncio.to_thread(work)
+    except (WorkspaceError, OSError) as exc:
+        raise _ws_http_error(exc)
+    if not result.get("noop"):
+        _publish_project_event("file.changed", project_id, path=dst, action="rename",
+                               by=payload.by, iteration=payload.iteration, from_path=src)
+    return {"ok": True, **result}
 
 
 # ── IDE workspace file copy ────────────────────────────────────────────── #
 
 @app.post("/api/projects/{project_id}/file/copy")
-async def copy_file(request: Request, project_id: str,
-                    payload: dict[str, Any]) -> dict[str, Any]:
-    """Copy a project file. Body: { from, to, by?, iteration? }"""
-    from ..authz import authorizer
+async def copy_file(request: Request, project_id: str, payload: _MoveOp) -> dict[str, Any]:
+    """Copy a file/folder byte-for-byte (``shutil.copy2``)."""
     _charge(request)
-    project = _project_or_404(request, project_id)
-    chain = _resource(ResourceKind.PROJECT, project_id)
-    authorizer.check_owned(principal_of(request), Permission.WORKSPACE_WRITE,
-                           chain.as_resource() if chain else None)
-    src = str(payload.get("from", "")).strip()
-    dst = str(payload.get("to", "")).strip()
-    by = str(payload.get("by", "editor"))
-    iteration = int(payload.get("iteration", 0))
+    project = _project_access(request, project_id, Permission.WORKSPACE_WRITE)
+    src, dst = _clean_rel(payload.src), _clean_rel(payload.to)
     if not src or not dst:
         raise HTTPException(400, "from and to are required")
-    ws = Workspace(project.root)
+
+    def work() -> dict[str, Any]:
+        with _project_file_lock(project_id):
+            return _ws_writer(project).copy(src, dst, by=payload.by,
+                                            iteration=payload.iteration,
+                                            overwrite=payload.overwrite)
     try:
-        if not ws.exists(src):
-            raise WorkspaceError(f"source not found: {src}")
-        content = ws.read(src)
-        ws.write(dst, content, by=by, iteration=iteration)
-        bus.publish("file.changed", project_id,
-                    path=dst, action="copy", by=by, iteration=iteration,
-                    from_path=src)
-        return {"ok": True, "from": src, "to": dst}
-    except WorkspaceError as exc:
-        raise HTTPException(404 if "not found" in str(exc).lower() else 400, str(exc))
+        result = await asyncio.to_thread(work)
+    except (WorkspaceError, OSError) as exc:
+        raise _ws_http_error(exc)
+    _publish_project_event("file.changed", project_id, path=dst, action="copy",
+                           by=payload.by, iteration=payload.iteration, from_path=src)
+    return {"ok": True, **result}
 
 
 # ── IDE workspace folder create ────────────────────────────────────────── #
 
 @app.post("/api/projects/{project_id}/file/mkdir")
-async def mkdir_folder(request: Request, project_id: str,
-                       payload: dict[str, Any]) -> dict[str, Any]:
+async def mkdir_folder(request: Request, project_id: str, payload: _PathOp) -> dict[str, Any]:
     """Create a project folder. Body: { path, by?, iteration? }"""
-    from ..authz import authorizer
     _charge(request)
-    project = _project_or_404(request, project_id)
-    chain = _resource(ResourceKind.PROJECT, project_id)
-    authorizer.check_owned(principal_of(request), Permission.WORKSPACE_WRITE,
-                           chain.as_resource() if chain else None)
-    rel = str(payload.get("path", "")).strip()
-    by = str(payload.get("by", "editor"))
-    iteration = int(payload.get("iteration", 0))
+    project = _project_access(request, project_id, Permission.WORKSPACE_WRITE)
+    rel = _clean_rel(payload.path)
     if not rel:
         raise HTTPException(400, "path is required")
-    ws = Workspace(project.root)
-    try:
-        p = ws.resolve(rel, for_write=True)
+
+    def work() -> None:
+        ws = _ws_writer(project)
+        p = ws.resolve(rel, for_write=True, screen_type=False)
         p.mkdir(parents=True, exist_ok=True)
-        bus.publish("file.changed", project_id,
-                    path=rel, action="mkdir", by=by, iteration=iteration)
-        return {"ok": True, "path": rel}
-    except WorkspaceError as exc:
-        raise HTTPException(400, str(exc))
+    try:
+        await asyncio.to_thread(work)
+    except (WorkspaceError, OSError) as exc:
+        raise _ws_http_error(exc)
+    _publish_project_event("file.changed", project_id, path=rel, action="mkdir",
+                           by=payload.by, iteration=payload.iteration)
+    return {"ok": True, "path": rel}
 
 
 # ── IDE: AI coding assistant (Manual Mode) ─────────────────────────────── #
 
+#: Supported deterministic features, offered when no external model exists.
+#: These are real capabilities of the deterministic engine, not chat answers.
+_DETERMINISTIC_ALTERNATIVES = [
+    "Start an autonomous run from the Runs panel: the deterministic engine plans, "
+    "generates, executes and verifies a web app without any API key.",
+    "Edit files directly in the editor, review changes with diffs and restore checkpoints.",
+]
+
+_CHANGE_BLOCK = re.compile(
+    r"```(?:[\w+.-]+[ \t]+)?(file|delete):[ \t]*([^\s`]+)[^\n]*\n(.*?)```", re.DOTALL)
+
+
+def parse_proposed_changes(text: str) -> list[dict[str, Any]]:
+    """Extract file proposals from a model answer.
+
+    The assistant is asked to put the complete new content of each changed file
+    in a fenced block whose info string is ``file:<path>`` (or ``delete:<path>``
+    with an empty body). Anything else in the answer is explanation only.
+    """
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for kind, path, body in _CHANGE_BLOCK.findall(text or ""):
+        rel = _clean_rel(path)
+        if not rel or rel in seen:
+            continue
+        seen.add(rel)
+        if kind == "delete":
+            out.append({"path": rel, "action": "delete", "new_content": ""})
+        else:
+            out.append({"path": rel, "action": "update", "new_content": body})
+    return out[:20]
+
+
+def _classify_chat_failure(exc: Exception) -> tuple[int, str, str]:
+    """(http status, error code, user message) for a failed assistant call.
+
+    The deterministic engine has no chat handler, so its "unsupported" error is
+    skipped: the meaningful cause is the remote provider's own failure.
+    """
+    from ..llm.base import ErrorKind, ProviderError
+    decision = getattr(exc, "decision", None)
+    kinds: list[str] = []
+    if decision is not None:
+        for attempt in getattr(decision, "attempts", []):
+            model = catalog.get(attempt.get("model", ""))
+            if model is not None and model.provider == "helix_local":
+                continue
+            if not attempt.get("ok") and attempt.get("error"):
+                kinds.append(attempt["error"])
+    if not kinds and isinstance(exc, ProviderError):
+        kinds.append(exc.kind.value)
+    kind = kinds[-1] if kinds else "unknown"
+    table = {
+        ErrorKind.AUTH.value: (502, "provider_auth_failed",
+                               "The AI provider rejected the API key. Check the key in "
+                               "Settings → Providers and try again."),
+        ErrorKind.RATE_LIMIT.value: (429, "provider_rate_limited",
+                                     "The AI provider is rate-limiting requests. Wait a "
+                                     "moment and retry."),
+        ErrorKind.QUOTA.value: (429, "provider_quota_exhausted",
+                                "The AI provider reports that the account quota is used up."),
+        ErrorKind.TIMEOUT.value: (504, "provider_timeout",
+                                  "The AI provider did not answer in time. Retry, or pick a "
+                                  "faster model."),
+        ErrorKind.NETWORK.value: (502, "provider_unreachable",
+                                  "The AI provider could not be reached (network error or "
+                                  "wrong base URL)."),
+        ErrorKind.UNSUPPORTED.value: (502, "model_unavailable",
+                                      "The selected model cannot serve this request."),
+        ErrorKind.NOT_CONFIGURED.value: (503, "no_model_available",
+                                         "No AI provider is configured for this account."),
+        ErrorKind.EXHAUSTED.value: (503, "no_model_available",
+                                    "No configured AI model could serve this request."),
+        ErrorKind.SERVER.value: (502, "provider_error",
+                                 "The AI provider returned a server error. Retry later."),
+        ErrorKind.BAD_RESPONSE.value: (502, "provider_bad_response",
+                                       "The AI provider returned an unusable response."),
+    }
+    if isinstance(exc, ProviderError) and "spend cap" in exc.message:
+        return 429, "spend_cap_reached", "Your daily model spend cap has been reached."
+    return table.get(kind, (502, "provider_error", "The AI request failed."))
+
+
 @app.post("/api/projects/{project_id}/ai/chat")
 async def ai_chat(request: Request, project_id: str,
-                  payload: dict[str, Any]) -> dict[str, Any]:
-    """AI coding assistant: explain, fix, generate, refactor, etc.
+                  payload: dict[str, Any]) -> Response:
+    """AI coding assistant: explain, fix, generate, refactor.
 
     Body: { action, message, file_path?, selection?, context_files?, mode? }
-    Returns proposed changes as a reviewable diff set (never auto-applied).
+
+    Truthful by construction (BUG-012): ``ok`` is true only when an external
+    model actually answered. With no model configured the response is a 503
+    ``no_model_available`` that says so and lists what *does* work offline.
+    Proposed file changes are parsed from the answer into a review-before-apply
+    diff set; nothing is written until the user accepts it.
     """
-    from ..authz import authorizer
-    from ..llm.router import router as model_router
-    from ..llm.catalog import catalog
-    from ..bus import bus
-    _charge(request)
+    from ..llm.base import LLMRequest, Message, ProviderError
+    # Model calls have their own budget tier, shared with the agents (BUG-021).
+    _charge(request, "model_call")
     p = principal_of(request)
-    project = _project_or_404(request, project_id)
-    chain = _resource(ResourceKind.PROJECT, project_id)
-    authorizer.check_owned(p, Permission.WORKSPACE_READ,
-                           chain.as_resource() if chain else None)
-    action = str(payload.get("action", "explain"))
-    message = str(payload.get("message", ""))
+    # Proposing changes and spending model budget is a write-level action (BUG-016).
+    project = _project_access(request, project_id, Permission.WORKSPACE_WRITE)
+    action = str(payload.get("action", "explain"))[:40]
+    message = str(payload.get("message", ""))[:20_000]
     file_path = payload.get("file_path")
     selection = payload.get("selection")
-    context_files = payload.get("context_files", [])
-    mode = str(payload.get("mode", "manual"))
-    if not message:
+    context_files = payload.get("context_files") or []
+    if isinstance(context_files, str):
+        context_files = [context_files]
+    if not isinstance(context_files, list):
+        raise HTTPException(422, "context_files must be a list of paths")
+    if not message.strip():
         raise HTTPException(400, "message is required")
-    # Build bounded context from relevant files only
-    ws = Workspace(project.root)
-    context_parts = []
-    for cf in context_files[:5]:
-        try:
-            if ws.exists(str(cf)):
-                content = ws.read(str(cf))
-                context_parts.append(f"### File: {cf}\n```\n{content}\n```\n")
-        except WorkspaceError:
-            pass
-    current_file = ""
-    if file_path and ws.exists(str(file_path)):
-        current_file = ws.read(str(file_path))
-        context_parts.insert(0, f"### Current File: {file_path}\n```\n{current_file}\n```\n")
-    context = "\n".join(context_parts) if context_parts else "(no project files in context)"
+
+    cap_req = CapabilityRequest(needs={Capability.CODING: 0.8, Capability.TEXT: 0.6},
+                                hard=[Capability.CODING], label="ai.coding.assist")
+    decision = model_router.rank(cap_req, user_id=p.id)
+    remote = [m for m in decision.chain
+              if (catalog.get(m) is not None and catalog.get(m).provider != "helix_local")]
+    if not remote:
+        return JSONResponse(status_code=503, content={
+            "ok": False, "error": "no_model_available",
+            "message": ("No external AI model is available. Add an API key for OpenAI, "
+                        "Anthropic, Google or an OpenAI-compatible provider, or start a "
+                        "local Ollama server, then retry. The built-in deterministic engine "
+                        "is not a chat model and cannot answer free-form questions."),
+            "deterministic_alternatives": _DETERMINISTIC_ALTERNATIVES,
+            "model": None, "proposed_changes": []})
+
+    def build_context() -> tuple[str, list[dict[str, str]]]:
+        ws = _ws_reader(project)
+        parts: list[str] = []
+        skipped: list[dict[str, str]] = []
+        names = ([str(file_path)] if file_path else []) + [str(c) for c in context_files[:5]]
+        for i, name in enumerate(dict.fromkeys(_clean_rel(n) for n in names if n)):
+            try:
+                text, truncated = ws.read_preview(name, 60_000)
+            except SensitivePath:
+                skipped.append({"path": name, "reason": "secret-bearing file never sent to a model"})
+                continue
+            except (WorkspaceError, OSError):
+                skipped.append({"path": name, "reason": "not readable"})
+                continue
+            label = "Current File" if (i == 0 and file_path) else "File"
+            note = " (truncated preview)" if truncated else ""
+            parts.append(f"### {label}: {name}{note}\n```\n{text}\n```\n")
+        return ("\n".join(parts) or "(no project files in context)"), skipped
+
+    context, skipped = await asyncio.to_thread(build_context)
     prompt = (
-        f"You are a senior software engineer helping with manual AI coding.\n"
-        f"Project: {project.name}\nAction: {action}\n"
-        f"User request: {message}\n\n"
+        "You are a senior software engineer helping with manual coding in an IDE.\n"
+        f"Project: {project.name}\nAction: {action}\nUser request: {message}\n\n"
         f"Project context (bounded, relevant files only):\n{context}\n\n"
-        f"Current file selection: {json.dumps(selection) if selection else 'none'}\n\n"
-        f"Respond with: (1) explanation, (2) proposed code changes as file diffs, "
-        f"(3) rationale. Do not claim changes were applied — they are proposals only."
-    )
-    # Route through the shared model router
+        f"Current selection: {json.dumps(selection)[:4000] if selection else 'none'}\n\n"
+        "Answer with an explanation. If you propose changes, give the COMPLETE new "
+        "content of each changed file in a fenced code block whose info string is "
+        "`file:<relative/path>` (for example ```file:src/app.js). To delete a file use "
+        "an empty block with info string `delete:<relative/path>`. Never claim a change "
+        "was applied: the user reviews every change before it is written.")
+    req = LLMRequest(task="ai.coding.assist", messages=[Message(role="user", content=prompt)])
     try:
-        from ..llm.base import LLMRequest, Message
-        cap_req = CapabilityRequest(needs={Capability.CODING: 0.8, Capability.TEXT: 0.6},
-                                    hard=[Capability.CODING], label="ai.coding.assist")
-        req = LLMRequest(task="ai.coding.assist", messages=[Message(role="user", content=prompt)])
-        result, decision = model_router.invoke(cap_req, req, user_id=p.id)
-        response_text = result.text or "(no response)"
-        model_used = result.model_id or decision.chosen or "unknown"
+        # The router blocks (network I/O, retry backoff): keep it off the loop (BUG-014).
+        result, decision = await asyncio.to_thread(model_router.invoke, cap_req, req,
+                                                   None, 4, 1, p.id)
     except Exception as exc:
-        response_text = f"AI assistant unavailable: {exc}"
-        model_used = "none"
-    # Publish event for UI
-    bus.publish("ai.response", project_id,
-                action=action, model=model_used, message=message[:200])
-    return {
-        "ok": True,
-        "action": action,
-        "response": response_text,
-        "model": model_used,
-        "context_files": context_files,
-        "proposed_changes": [],  # populated by diff review endpoint
-    }
+        status, code, msg = _classify_chat_failure(exc)
+        _publish_project_event("ai.response", project_id, action=action, ok=False,
+                               error=code, user_id=p.id)
+        return JSONResponse(status_code=status, content={
+            "ok": False, "error": code, "message": msg, "model": None,
+            "proposed_changes": [], "retryable": status in (429, 502, 503, 504)})
+    if getattr(result, "deterministic", False):
+        # Defensive: the deterministic engine must never be presented as a chat model.
+        return JSONResponse(status_code=503, content={
+            "ok": False, "error": "no_model_available",
+            "message": "Only the deterministic engine answered; it is not a chat model.",
+            "deterministic_alternatives": _DETERMINISTIC_ALTERNATIVES,
+            "model": None, "proposed_changes": []})
+    response_text = result.text or ""
+    proposals = parse_proposed_changes(response_text)
+    diff_payload: dict[str, Any] | None = None
+    if proposals:
+        try:
+            diff_payload = await asyncio.to_thread(
+                _create_diff_set, project, proposals, p.id, "ai")
+        except HTTPException:
+            diff_payload = None
+    _publish_project_event("ai.response", project_id, action=action, ok=True,
+                           model=result.model_id, user_id=p.id,
+                           proposed=len(proposals))
+    return JSONResponse({
+        "ok": True, "action": action, "response": response_text,
+        "model": result.model_id or decision.chosen,
+        "provider": getattr(decision, "provider", None),
+        "fell_back": bool(getattr(decision, "fell_back", False)),
+        "context_files": context_files, "skipped_context": skipped,
+        "proposed_changes": diff_payload["changes"] if diff_payload else [],
+        "diff_id": diff_payload["diff_id"] if diff_payload else None,
+    })
 
 
 # ── IDE: Diff review and apply ─────────────────────────────────────────── #
+#
+# Review-before-apply. Each change records the sha256 of the file it was
+# computed against (``base_sha256``); accepting re-checks that hash under a
+# per-project lock, so a user edit made after the proposal is never silently
+# overwritten (409 instead). Accepted changes are consumed (no replay), a
+# ``delete`` deletes, and a checkpoint is taken before anything is written
+# (BUG-010). Diff sets expire and the store is bounded (BUG-032).
 
-# In-memory store for pending diff sets (per project). In production this would
-# be backed by the checkpoint/store layer with TTL.
-_pending_diffs: dict[str, list[dict[str, Any]]] = {}
+_DIFF_TTL_S = 3600.0
+_DIFF_MAX_SETS = 64
+_pending_diffs: dict[str, dict[str, Any]] = {}
+_project_locks: dict[str, threading.Lock] = {}
+_project_locks_guard = threading.Lock()
+
+
+def _project_file_lock(project_id: str) -> threading.Lock:
+    with _project_locks_guard:
+        lock = _project_locks.get(project_id)
+        if lock is None:
+            if len(_project_locks) > 512:
+                for key in [k for k, v in _project_locks.items() if not v.locked()][:256]:
+                    _project_locks.pop(key, None)
+            lock = _project_locks[project_id] = threading.Lock()
+        return lock
+
+
+def _prune_diffs(now: float | None = None) -> None:
+    now = now or time.time()
+    for key in [k for k, v in _pending_diffs.items() if now - v["created_at"] > _DIFF_TTL_S]:
+        _pending_diffs.pop(key, None)
+    while len(_pending_diffs) > _DIFF_MAX_SETS:
+        oldest = min(_pending_diffs, key=lambda k: _pending_diffs[k]["created_at"])
+        _pending_diffs.pop(oldest, None)
+
+
+def _current_state(ws: Workspace, path: str) -> tuple[str | None, str]:
+    """(sha256 or None if absent, text) of a file; refuses binary/oversized files."""
+    if not ws.exists(path):
+        return None, ""
+    doc = ws.read_document(path)
+    if not doc.get("editable"):
+        raise HTTPException(409, f"{path} is not an editable text file")
+    return doc["sha256"], doc["content"]
+
+
+def _create_diff_set(project: Project, changes: list[dict[str, Any]], created_by: str,
+                     source: str = "client") -> dict[str, Any]:
+    ws = _ws_reader(project)
+    diff_id = f"diff_{uuid.uuid4().hex[:16]}"
+    out: list[dict[str, Any]] = []
+    for ch in changes[:50]:
+        if not isinstance(ch, dict):
+            continue
+        path = _clean_rel(ch.get("path", ""))
+        if not path:
+            continue
+        action = str(ch.get("action", "update")).lower()
+        if action not in ("create", "update", "delete"):
+            raise HTTPException(422, f"unsupported action {action!r} for {path}")
+        try:
+            ws.resolve(path, for_write=True)
+        except (WorkspaceError, OSError) as exc:
+            raise _ws_http_error(exc)
+        try:
+            base_sha, current = _current_state(ws, path)
+        except (WorkspaceError, OSError) as exc:
+            raise _ws_http_error(exc)
+        new_content = "" if action == "delete" else str(ch.get("new_content", ""))
+        if action == "delete" and base_sha is None:
+            raise HTTPException(404, f"cannot delete {path}: file does not exist")
+        if action != "delete":
+            action = "update" if base_sha is not None else "create"
+        # The client's view of the original (if supplied) must match the file
+        # now; otherwise the proposal was computed against stale content.
+        claimed_old = ch.get("old_content")
+        conflict = claimed_old is not None and base_sha is not None and str(claimed_old) != current
+        diff_lines = list(difflib.unified_diff(
+            current.splitlines(), new_content.splitlines(),
+            fromfile=f"a/{path}", tofile=f"b/{path}" if action != "delete" else "/dev/null",
+            n=3, lineterm=""))
+        out.append({
+            "path": path, "action": action, "new_content": new_content,
+            "old_content": current, "base_sha256": base_sha,
+            "diff": "\n".join(diff_lines)[:200_000],
+            "added_lines": sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++")),
+            "removed_lines": sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---")),
+            "conflict": conflict,
+            "current_content": current if conflict else "",
+        })
+    if not out:
+        raise HTTPException(400, "changes list is required")
+    _prune_diffs()
+    _pending_diffs[diff_id] = {"id": diff_id, "project_id": project.id,
+                               "created_at": time.time(), "created_by": created_by,
+                               "source": source, "changes": out}
+    _publish_project_event("diff.created", project.id, diff_id=diff_id,
+                           paths=[c["path"] for c in out], source=source)
+    return {"ok": True, "diff_id": diff_id, "changes": out}
+
+
+def _diff_set_or_404(project_id: str, diff_id: str) -> dict[str, Any]:
+    _prune_diffs()
+    diff_set = _pending_diffs.get(diff_id)
+    if not diff_set or diff_set["project_id"] != project_id:
+        raise HTTPException(404, "diff set not found, already applied, or expired")
+    return diff_set
 
 
 @app.post("/api/projects/{project_id}/ai/diff")
 async def ai_diff(request: Request, project_id: str,
                   payload: dict[str, Any]) -> dict[str, Any]:
-    """Generate a reviewable diff set from AI-proposed changes.
-
-    Body: { changes: [{ path, old_content, new_content, action }] }
-    Returns a diff set with unique ID for accept/reject.
-    """
-    from ..authz import authorizer
+    """Create a reviewable diff set. Body: { changes: [{ path, new_content, action, old_content? }] }"""
     _charge(request)
-    project = _project_or_404(request, project_id)
-    chain = _resource(ResourceKind.PROJECT, project_id)
-    authorizer.check_owned(principal_of(request), Permission.WORKSPACE_READ,
-                           chain.as_resource() if chain else None)
+    project = _project_access(request, project_id, Permission.WORKSPACE_WRITE)
     changes = payload.get("changes", [])
     if not isinstance(changes, list) or not changes:
         raise HTTPException(400, "changes list is required")
-    import uuid as _uuid
-    diff_id = f"diff_{_uuid.uuid4().hex[:12]}"
-    diff_set = {
-        "id": diff_id,
-        "project_id": project_id,
-        "created_at": time.time(),
-        "changes": [],
-    }
-    ws = Workspace(project.root)
-    for ch in changes:
-        path = str(ch.get("path", ""))
-        old_content = str(ch.get("old_content", ""))
-        new_content = str(ch.get("new_content", ""))
-        action = str(ch.get("action", "update"))
-        if not path:
-            continue
-        # Compute diff
-        import difflib
-        diff_lines = list(difflib.unified_diff(
-            old_content.splitlines(), new_content.splitlines(),
-            fromfile=f"a/{path}", tofile=f"b/{path}", n=2, lineterm=""))
-        diff_text = "\n".join(diff_lines)
-        added = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
-        removed = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
-        # Check if file exists and content matches old (conflict detection)
-        current_content = ""
-        conflict = False
-        if ws.exists(path):
-            try:
-                current_content = ws.read(path)
-                if current_content != old_content:
-                    conflict = True
-            except WorkspaceError:
-                conflict = True
-        diff_set["changes"].append({
-            "path": path,
-            "action": action,
-            "old_content": old_content,
-            "new_content": new_content,
-            "diff": diff_text,
-            "added_lines": added,
-            "removed_lines": removed,
-            "conflict": conflict,
-            "current_content": current_content if conflict else "",
-        })
-    _pending_diffs[project_id] = diff_set
-    return {"ok": True, "diff_id": diff_id, "changes": diff_set["changes"]}
+    return await asyncio.to_thread(_create_diff_set, project, changes,
+                                   principal_of(request).id, "client")
+
+
+@app.get("/api/projects/{project_id}/ai/diff")
+async def list_diffs(request: Request, project_id: str) -> dict[str, Any]:
+    """Pending diff sets for this project (newest first)."""
+    _charge(request)
+    _project_access(request, project_id, Permission.WORKSPACE_READ)
+    _prune_diffs()
+    sets = sorted((d for d in _pending_diffs.values() if d["project_id"] == project_id),
+                  key=lambda d: d["created_at"], reverse=True)
+    return {"diffs": [{"diff_id": d["id"], "created_at": d["created_at"], "source": d["source"],
+                       "changes": d["changes"]} for d in sets]}
 
 
 @app.post("/api/projects/{project_id}/ai/diff/accept")
 async def accept_diff(request: Request, project_id: str,
                       payload: dict[str, Any]) -> dict[str, Any]:
-    """Accept AI-proposed changes (all or individual files).
-
-    Body: { diff_id, accept_all?: bool, accept_paths?: [str] }
-    """
-    from ..authz import authorizer
+    """Apply accepted changes. Body: { diff_id, accept_all?: bool, accept_paths?: [str] }"""
     _charge(request)
-    project = _project_or_404(request, project_id)
-    chain = _resource(ResourceKind.PROJECT, project_id)
-    authorizer.check_owned(principal_of(request), Permission.WORKSPACE_WRITE,
-                           chain.as_resource() if chain else None)
+    project = _project_access(request, project_id, Permission.WORKSPACE_WRITE)
     diff_id = str(payload.get("diff_id", ""))
     accept_all = bool(payload.get("accept_all", False))
-    accept_paths = payload.get("accept_paths", [])
-    diff_set = _pending_diffs.get(project_id)
-    if not diff_set or diff_set["id"] != diff_id:
-        raise HTTPException(404, "diff set not found or expired")
-    ws = Workspace(project.root)
-    accepted = []
-    for ch in diff_set["changes"]:
-        path = ch["path"]
-        if not accept_all and path not in accept_paths:
-            continue
-        if ch.get("conflict"):
-            raise HTTPException(409, f"conflict on {path}: file changed since diff was created")
-        ws.write(path, ch["new_content"], by="ai", iteration=0)
-        bus.publish("file.changed", project_id,
-                    path=path, action=ch["action"], by="ai", iteration=0)
-        accepted.append(path)
-    return {"ok": True, "accepted": accepted, "diff_id": diff_id}
+    accept_paths = payload.get("accept_paths") or []
+    if not isinstance(accept_paths, list):
+        raise HTTPException(422, "accept_paths must be a list")
+    wanted = {_clean_rel(x) for x in accept_paths}
+
+    def work() -> dict[str, Any]:
+        with _project_file_lock(project_id):
+            diff_set = _diff_set_or_404(project_id, diff_id)
+            selected = [c for c in diff_set["changes"] if accept_all or c["path"] in wanted]
+            if not selected:
+                raise HTTPException(400, "no matching changes to accept")
+            ws = _ws_writer(project)
+            # Validate everything first: either the whole selection applies or nothing does.
+            conflicts = []
+            for ch in selected:
+                current_sha = (sha256_bytes(ws.resolve(ch["path"]).read_bytes())
+                               if ws.exists(ch["path"]) else None)
+                if ch.get("conflict") or current_sha != ch["base_sha256"]:
+                    conflicts.append(ch["path"])
+            if conflicts:
+                raise HTTPException(409, "conflict: changed since the diff was created: "
+                                         + ", ".join(conflicts))
+            ckpt = checkpoint_manager.checkpoint(
+                project.root, label="before-ai-diff", reason=f"before applying {diff_id}",
+                project_id=project.id, helix_owned=project.helix_owned)
+            applied = []
+            for ch in selected:
+                if ch["action"] == "delete":
+                    ws.delete(ch["path"], by="ai")
+                else:
+                    ws.write(ch["path"], ch["new_content"], by="ai")
+                applied.append({"path": ch["path"], "action": ch["action"]})
+            remaining = [c for c in diff_set["changes"] if c not in selected]
+            if remaining:
+                diff_set["changes"] = remaining
+            else:
+                _pending_diffs.pop(diff_id, None)
+            return {"applied": applied, "checkpoint": ckpt.id, "remaining": len(remaining)}
+    try:
+        result = await asyncio.to_thread(work)
+    except (WorkspaceError, OSError) as exc:
+        raise _ws_http_error(exc)
+    for item in result["applied"]:
+        _publish_project_event("file.changed", project_id, path=item["path"],
+                               action=item["action"], by="ai", iteration=0)
+    _publish_project_event("diff.applied", project_id, diff_id=diff_id,
+                           paths=[i["path"] for i in result["applied"]])
+    return {"ok": True, "accepted": [i["path"] for i in result["applied"]],
+            "diff_id": diff_id, "checkpoint_id": result["checkpoint"],
+            "remaining": result["remaining"]}
 
 
 @app.post("/api/projects/{project_id}/ai/diff/reject")
 async def reject_diff(request: Request, project_id: str,
                       payload: dict[str, Any]) -> dict[str, Any]:
-    """Reject AI-proposed changes (all or individual files).
-
-    Body: { diff_id, reject_all?: bool, reject_paths?: [str] }
-    """
-    from ..authz import authorizer
+    """Discard proposed changes. Body: { diff_id, reject_all?: bool, reject_paths?: [str] }"""
     _charge(request)
-    project = _project_or_404(request, project_id)
-    chain = _resource(ResourceKind.PROJECT, project_id)
-    authorizer.check_owned(principal_of(request), Permission.WORKSPACE_WRITE,
-                           chain.as_resource() if chain else None)
+    _project_access(request, project_id, Permission.WORKSPACE_WRITE)
     diff_id = str(payload.get("diff_id", ""))
     reject_all = bool(payload.get("reject_all", False))
-    reject_paths = payload.get("reject_paths", [])
-    diff_set = _pending_diffs.get(project_id)
-    if not diff_set or diff_set["id"] != diff_id:
-        raise HTTPException(404, "diff set not found or expired")
-    rejected = []
-    for ch in diff_set["changes"]:
-        path = ch["path"]
-        if not reject_all and path not in reject_paths:
-            continue
-        rejected.append(path)
-    return {"ok": True, "rejected": rejected, "diff_id": diff_id}
+    reject_paths = payload.get("reject_paths") or []
+    if not isinstance(reject_paths, list):
+        raise HTTPException(422, "reject_paths must be a list")
+    wanted = {_clean_rel(x) for x in reject_paths}
+    with _project_file_lock(project_id):
+        diff_set = _diff_set_or_404(project_id, diff_id)
+        rejected = [c["path"] for c in diff_set["changes"] if reject_all or c["path"] in wanted]
+        remaining = [c for c in diff_set["changes"] if c["path"] not in rejected]
+        if remaining:
+            diff_set["changes"] = remaining
+        else:
+            _pending_diffs.pop(diff_id, None)
+    _publish_project_event("diff.rejected", project_id, diff_id=diff_id, paths=rejected)
+    return {"ok": True, "rejected": rejected, "diff_id": diff_id, "remaining": len(remaining)}
 
 
 # ── IDE: Integrated terminal ───────────────────────────────────────────── #
+#
+# Fail-closed (BUG-003). CODRA has no verified OS-level sandbox for commands
+# typed into a browser, so execution is disabled unless the operator opts into
+# an *unsandboxed host shell* in single-user local mode (``settings.terminal_policy``).
+# The allowlist, project-root cwd, scrubbed environment and timeout below are
+# accident-prevention measures, not isolation.
 
-# In-memory terminal sessions (per project). Backed by the execution runner.
 _terminal_sessions: dict[str, dict[str, Any]] = {}
+
+
+@app.get("/api/terminal/status")
+async def terminal_status(request: Request) -> dict[str, Any]:
+    """Whether the terminal can run commands here, and an honest explanation."""
+    _charge(request)
+    enabled, reason = settings.terminal_policy()
+    return {"enabled": enabled, "isolation": "none" if enabled else "n/a",
+            "sandboxed": False, "message": reason}
 
 
 @app.post("/api/projects/{project_id}/terminal/exec")
 async def terminal_exec(request: Request, project_id: str,
-                        payload: dict[str, Any]) -> dict[str, Any]:
-    """Execute a command in the isolated project terminal.
+                        payload: dict[str, Any]) -> Response:
+    """Run one allowlisted command in the project directory (operator opt-in only).
 
-    Body: { command, cwd? }
-    Commands are scoped to the project root with resource limits.
+    Body: { command, cwd? }  — ``cwd`` is relative to the project root and must
+    resolve inside it (BUG-004).
     """
-    from ..authz import authorizer
-    from ..execution.commands import validate, run as run_command, CommandResult
+    from ..execution.commands import run as run_command, validate
     _charge(request)
-    project = _project_or_404(request, project_id)
-    chain = _resource(ResourceKind.PROJECT, project_id)
-    authorizer.check_owned(principal_of(request), Permission.EXECUTION_CONTROL,
-                           chain.as_resource() if chain else None)
-    command = str(payload.get("command", "")).strip()
-    cwd = str(payload.get("cwd", project.root))
+    project = _project_access(request, project_id, Permission.EXECUTION_CONTROL)
+    enabled, reason = settings.terminal_policy()
+    if not enabled:
+        return JSONResponse(status_code=503, content={
+            "ok": False, "error": "terminal_disabled", "message": reason})
+    command = str(payload.get("command", "")).strip()[:4000]
     if not command:
         raise HTTPException(400, "command is required")
-    # Validate command against allowlist (no shell escapes)
-    refusal = validate(command, Path(cwd))
+    root = Path(project.root).resolve()
+    requested = str(payload.get("cwd") or "").strip()
+    target = (root / requested.lstrip("/\\")).resolve() if requested else root
+    if Path(requested).is_absolute():
+        target = Path(requested).resolve()
+    if not target.is_relative_to(root) or not target.is_dir():
+        raise HTTPException(400, "working directory must be a folder inside the project")
+    refusal = validate(command, target, root=root)
     if refusal:
         raise HTTPException(400, refusal)
-    # Scope to project root
-    project_root = str(project.root)
-    if not cwd.startswith(project_root):
-        cwd = project_root
     try:
-        result = run_command(command, Path(cwd), timeout=30)
-        _terminal_sessions[project_id] = {
-            "command": command, "cwd": cwd,
-            "finished": True, "code": result.exit_code,
-        }
-        bus.publish("terminal.output", project_id,
-                    command=command, output=result.stdout, error=result.stderr,
-                    code=result.exit_code)
-        return {"ok": True, "output": result.stdout, "error": result.stderr,
-                "code": result.exit_code}
-    except Exception as exc:
-        raise HTTPException(500, f"terminal execution failed: {exc}")
+        # A blocking subprocess must never stall the event loop (BUG-014).
+        result = await asyncio.to_thread(run_command, command, target, 30)
+    except Exception:
+        raise HTTPException(500, "terminal execution failed")
+    rel_cwd = str(target.relative_to(root)).replace("\\", "/")
+    _terminal_sessions[project_id] = {"command": command, "cwd": rel_cwd,
+                                      "finished": True, "code": result.exit_code}
+    stdout = (result.stdout or "")[-200_000:]
+    stderr = (result.stderr or "")[-50_000:]
+    _publish_project_event("terminal.output", project_id, command=command[:500],
+                           code=result.exit_code)
+    return JSONResponse({"ok": result.exit_code == 0, "output": stdout, "error": stderr,
+                         "code": result.exit_code, "cwd": rel_cwd})
 
 
 @app.post("/api/projects/{project_id}/terminal/stop")
 async def terminal_stop(request: Request, project_id: str,
                         payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Stop a running terminal/process for the project."""
-    from ..authz import authorizer
-    from ..execution.runner import runtime_manager
+    """Stop the project's running app process (and forget the terminal session)."""
     _charge(request)
-    project = _project_or_404(request, project_id)
-    chain = _resource(ResourceKind.PROJECT, project_id)
-    authorizer.check_owned(principal_of(request), Permission.EXECUTION_CONTROL,
-                           chain.as_resource() if chain else None)
-    runtime_manager.stop(project_id)
+    _project_access(request, project_id, Permission.EXECUTION_CONTROL)
+    await asyncio.to_thread(runtime_manager.stop, project_id)
     _terminal_sessions.pop(project_id, None)
-    bus.publish("terminal.stopped", project_id)
+    _publish_project_event("terminal.stopped", project_id)
     return {"ok": True, "stopped": True}
 
 
@@ -1321,13 +1765,16 @@ async def runtime_control(request: Request, project_id: str, action: str) -> dic
     authorizer.check_owned(principal_of(request), Permission.EXECUTION_CONTROL,
                            chain.as_resource() if chain else None)
     if action == "stop":
-        runtime_manager.stop(project_id)
+        # stop() waits for the process group to exit: keep it off the loop (BUG-014).
+        await asyncio.to_thread(runtime_manager.stop, project_id)
         return {"running": False}
     if action in ("start", "restart"):
         # ensure() spawns a process and blocks up to ~25 s on health probes:
         # never hold the event loop while unrelated requests starve.
         def _ensure_blocking() -> tuple:
-            ws = Workspace(project.root)
+            # Side-effect-free handle: starting the app must not git-init or
+            # create folders in an adopted repository (BUG-020).
+            ws = _ws_reader(project)
             from ..workspace.repo import profile as repo_profile
             prof = repo_profile(ws)
             return runtime_manager.ensure(
@@ -1346,9 +1793,11 @@ async def project_checkpoints(request: Request, project_id: str) -> dict[str, An
     chain = _resource(ResourceKind.PROJECT, project_id)
     authorizer.check_owned(principal_of(request), Permission.CHECKPOINT_READ,
                            chain.as_resource() if chain else None)
-    return {"status": checkpoint_manager.status(project.root),
-            "history": checkpoint_manager.history(project.root, limit=20),
-            "helix_owned": project.helix_owned}
+    # Both shell out to git: run them off the event loop (BUG-014).
+    status, history = await asyncio.to_thread(
+        lambda: (checkpoint_manager.status(project.root),
+                 checkpoint_manager.history(project.root, limit=20)))
+    return {"status": status, "history": history, "helix_owned": project.helix_owned}
 
 
 # --------------------------------------------------------------------------- #
@@ -1418,12 +1867,23 @@ async def add_message(request: Request, conversation_id: str,
         raise HTTPException(400, "role must be user or assistant")
     if not content.strip() or len(content) > 20_000:
         raise HTTPException(400, "message content must be 1..20000 characters")
-    message = ConversationMessage(
-        role=role, content=content[:20_000],
-        run_id=(str(payload["run_id"]) if payload.get("run_id") else None),
-        meta={k: v for k, v in (payload.get("meta") or {}).items()
-              if isinstance(k, str)} if isinstance(payload.get("meta"), dict) else {},
-    )
+    meta = ({k: v for k, v in payload["meta"].items() if isinstance(k, str)}
+            if isinstance(payload.get("meta"), dict) else {})
+    # Provenance is set by the server, never by the client (BUG-035): anything
+    # posted here was written by a browser, so an "assistant" message is a
+    # client-authored progress note, not a model answer (``source="client"``).
+    run_id = str(payload["run_id"]) if payload.get("run_id") else (
+        str(meta["run_id"]) if meta.get("run_id") else None)
+    # Event notes are idempotent: several open tabs observing the same run
+    # event must not each append a copy.
+    if meta.get("event"):
+        for existing in conv.messages:
+            if (existing.role == role and existing.content == content[:20_000]
+                    and existing.run_id == run_id
+                    and existing.meta.get("event") == meta.get("event")):
+                return existing.model_dump(mode="json")
+    message = ConversationMessage(role=role, content=content[:20_000], run_id=run_id, meta=meta,
+                                  source="client")
     conv.messages.append(message)
     conv.updated_at = time.time()
     store.save_conversation(conv)
@@ -1688,7 +2148,7 @@ def _read_report_markdown(path: Path) -> str:
 @app.get("/api/runs/{run_id}/report")
 async def run_report(request: Request, run_id: str) -> PlainTextResponse:
     _charge(request)
-    _run_or_404(request, run_id)
+    run = _run_or_404(request, run_id)
     arts = [a for a in store.list_artifacts(run_id) if a.kind == "report"]
     if not arts:
         raise HTTPException(404, "report not found")
@@ -1701,6 +2161,12 @@ async def run_report(request: Request, run_id: str) -> PlainTextResponse:
         raise HTTPException(422, "report content cannot be decoded")
     except OSError:
         raise HTTPException(404, "report not found")
+    if run.verification_state:
+        # The verifier writes its report before the completion gate classifies
+        # the run, so the final state is stated up front here: a partially
+        # verified run is never presented as fully verified (BUG-024/011).
+        markdown = (f"> **Verification state: {run.verification_state}** — "
+                    f"{run.verification_explanation or ''}\n\n" + markdown)
     return PlainTextResponse(markdown, media_type="text/markdown")
 
 
@@ -2000,8 +2466,26 @@ async def mint_ticket(request: Request, payload: dict[str, Any]) -> dict[str, An
 # --------------------------------------------------------------------------- #
 # frontend
 # --------------------------------------------------------------------------- #
+class _PublicAssets(StaticFiles):
+    """Serve only the browser assets the UI loads (BUG-037).
+
+    The frontend directory also holds ``package.json``, lock files, tests and
+    stray files; mounting it wholesale published all of them. Only the paths
+    below are served; everything else is a 404.
+    """
+
+    _ALLOWED_PREFIXES = ("js/", "monaco/")
+    _ALLOWED_FILES = {"styles.css", "favicon.ico", "favicon.svg"}
+
+    async def get_response(self, path: str, scope: Any) -> Response:
+        rel = path.replace("\\", "/").lstrip("/")
+        if not (rel in self._ALLOWED_FILES or rel.startswith(self._ALLOWED_PREFIXES)):
+            raise HTTPException(404, "not found")
+        return await super().get_response(path, scope)
+
+
 if FRONTEND_DIR.exists():
-    app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+    app.mount("/static", _PublicAssets(directory=str(FRONTEND_DIR)), name="static")
 
 
 @app.get("/")

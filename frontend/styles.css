@@ -999,3 +999,39 @@ textarea { resize: vertical; font-family: var(--sans); }
     justify-content: flex-start;
   }
 }
+
+/* ── IDE repair additions: per-file actions, chat states, copy-code ── */
+.tree-node { position: relative; }
+.tree-actions { margin-left: auto; display: none; gap: 2px; }
+.tree-node:hover > .tree-actions, .tree-node:focus-within > .tree-actions { display: inline-flex; }
+.tree-act { background: none; border: 0; color: var(--dim); cursor: pointer; padding: 0 3px; font-size: .78rem; line-height: 1; }
+.tree-act:hover { color: var(--text); }
+.tree-act.danger:hover { color: var(--danger); }
+.ai-msg.ai-error { background: var(--panel); border: 1px solid var(--line-soft); border-left: 3px solid var(--danger); }
+.ai-msg.ai-error .ai-label { color: var(--danger); }
+.ai-msg .ai-text.md p { margin: 0 0 6px; }
+.ai-msg .ai-text.md pre { padding: 8px; overflow: auto; }
+.ai-msg .ai-meta { margin-top: 4px; }
+.copy-code { position: absolute; top: 4px; right: 4px; opacity: .75; }
+.copy-code:hover { opacity: 1; }
+
+/* Project controls and autonomous run panel (IDE) */
+.project-controls { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.project-controls .topbar-select { flex: 1; min-width: 0; }
+.topbar-filter { width: 90px; background: var(--bg-2, #0f141b); color: inherit; border: 1px solid var(--line);
+  border-radius: 6px; padding: 3px 6px; font-size: .75rem; }
+.run-composer { padding: 8px 12px; border-bottom: 1px solid var(--line); display: grid; gap: 6px; }
+.run-composer textarea { width: 100%; resize: vertical; background: var(--bg-2, #0f141b); color: inherit;
+  border: 1px solid var(--line); border-radius: 6px; padding: 6px; font: inherit; font-size: .8rem; }
+.run-composer-row { display: flex; align-items: center; gap: 6px; }
+.run-composer-row input { width: 52px; background: var(--bg-2, #0f141b); color: inherit;
+  border: 1px solid var(--line); border-radius: 6px; padding: 2px 4px; }
+.run-composer-row .btn { margin-left: auto; }
+.run-status { padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: .78rem; display: grid; gap: 4px; }
+.run-status .run-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.run-history-head { padding: 8px 12px 2px; }
+.run-history { padding: 0 8px 8px; display: grid; gap: 2px; }
+.run-row { display: flex; align-items: center; gap: 6px; padding: 4px 6px; border-radius: 6px; cursor: pointer;
+  font-size: .75rem; background: none; border: 0; color: inherit; text-align: left; width: 100%; }
+.run-row:hover, .run-row.active { background: rgba(79,140,255,.12); }
+.run-row .req { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

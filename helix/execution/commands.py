@@ -117,7 +117,14 @@ def _explicit_path_is_trusted(arg0: str, cwd: Path) -> bool:
     return False
 
 
-def validate(command: str, cwd: Path) -> str | None:
+def validate(command: str, cwd: Path, root: Path | None = None) -> str | None:
+    """Return a refusal reason, or ``None`` if the command may run.
+
+    This is an allowlist for *usability and accident prevention*. It is not a
+    sandbox: an allowed interpreter can do anything the server user can.
+    ``root`` (when given) is the project root the working directory must
+    resolve inside; every containment check fails closed.
+    """
     low = command.lower()
     for frag in FORBIDDEN_FRAGMENTS:
         if frag in low:
@@ -157,12 +164,14 @@ def validate(command: str, cwd: Path) -> str | None:
     # crafted project path cannot turn the runner into a host-shell primitive.
     try:
         from ..config import WORKSPACES_DIR
-        if Path(cwd).resolve().relative_to(WORKSPACES_DIR.resolve()):
-            pass
-    except ValueError:
-        return f"working directory escapes the workspace root: {cwd}"
+        resolved = Path(cwd).resolve()
+        if not resolved.is_relative_to(WORKSPACES_DIR.resolve()):
+            return "working directory escapes the workspace root"
+        if root is not None and not resolved.is_relative_to(Path(root).resolve()):
+            return "working directory escapes the project root"
     except Exception:
-        pass
+        # Fail closed: an unresolvable path is never a reason to allow (BUG-004).
+        return "working directory could not be verified"
     return None
 
 
@@ -208,7 +217,9 @@ def run(command: str, cwd: Path, timeout: int | None = None,
     refusal = validate(command, cwd)
     if refusal:
         return CommandResult(command, 126, "", refusal, 0, refused=refusal)
-    started = time.time()
+    # Monotonic clock for deadlines and durations: a wall-clock jump (NTP,
+    # Windows time sync, sleep/resume) must not fake a timeout.
+    started = time.monotonic()
     # An allowlist, not a scrub list: the child sees only what it needs to run
     # plus what the caller passes explicitly. A scrub list had to be extended for
     # every new secret and silently leaked every one it had not heard of
@@ -227,9 +238,9 @@ def run(command: str, cwd: Path, timeout: int | None = None,
         proc = subprocess.Popen(cmd_parts, **popen_kwargs)  # type: ignore[arg-type]
     except FileNotFoundError:
         return CommandResult(command, 127, "", f"binary not found: {cmd_parts[0]}",
-                             int((time.time() - started) * 1000))
+                             int((time.monotonic() - started) * 1000))
     except Exception as exc:
-        return CommandResult(command, 1, "", str(exc), int((time.time() - started) * 1000))
+        return CommandResult(command, 1, "", str(exc), int((time.monotonic() - started) * 1000))
 
     # Drain both pipes on background threads. A single communicate(timeout=...)
     # loop would either lose the partial output or deadlock on a full pipe when
@@ -254,7 +265,7 @@ def run(command: str, cwd: Path, timeout: int | None = None,
     for r in readers:
         r.start()
 
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     cancelled = False
     timed_out = False
     while True:
@@ -263,7 +274,7 @@ def run(command: str, cwd: Path, timeout: int | None = None,
         if cancel is not None and cancel.is_set():
             cancelled = True
             break
-        if time.time() > deadline:
+        if time.monotonic() > deadline:
             timed_out = True
             break
         time.sleep(0.1)
@@ -274,7 +285,7 @@ def run(command: str, cwd: Path, timeout: int | None = None,
 
     out = "".join(captured["out"])
     err = "".join(captured["err"])
-    duration = int((time.time() - started) * 1000)
+    duration = int((time.monotonic() - started) * 1000)
     if cancelled:
         return CommandResult(command, 130, out[-20000:], (err + "\ncancelled").strip()[-4000:],
                              duration, cancelled=True)

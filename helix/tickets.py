@@ -28,6 +28,10 @@ Properties
   over the payload with ``HELIX_TICKET_SECRET``. When that is unset a random
   per-process key is generated, which is correct for one process and means
   tickets do not survive a restart — a multi-process deployment must set it.
+* **Revocation is immediate (BUG-042).** A ticket minted with an API token
+  records that token's id; every verification re-checks it, so revoking or
+  disabling the token kills its tickets at once, and the roles granted are those
+  the token holds *now*, never more than at mint time.
 """
 from __future__ import annotations
 
@@ -40,7 +44,7 @@ import secrets as _secrets
 import time
 from dataclasses import dataclass
 
-from .identity import Identity, Principal
+from .identity import Identity, Principal, token_store
 
 PREFIX = "tk1"
 STREAM = "stream"
@@ -69,10 +73,11 @@ class Ticket:
     roles: tuple[str, ...]
     scope: str
     expires_at: float
+    credential_id: str | None = None
 
     def principal(self) -> Principal:
         identity = Identity(id=self.user_id, kind="ticket", roles=self.roles)
-        return Principal(identity=identity, method="ticket")
+        return Principal(identity=identity, method="ticket", credential_id=self.credential_id)
 
 
 class TicketSigner:
@@ -97,6 +102,8 @@ class TicketSigner:
         expires = time.time() + ttl
         payload = {"sub": principal.id, "rol": list(principal.roles), "scp": scope,
                    "exp": round(expires, 3), "jti": _secrets.token_hex(6)}
+        if principal.method in ("api_token", "ticket") and principal.credential_id:
+            payload["cid"] = principal.credential_id
         body = _b64(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
         return f"{PREFIX}.{body}.{self._sign(body)}", expires
 
@@ -116,6 +123,7 @@ class TicketSigner:
             granted = str(payload["scp"])
             user_id = str(payload["sub"])
             roles = tuple(str(r) for r in payload.get("rol", ()))
+            credential_id = str(payload["cid"]) if payload.get("cid") else None
         except (ValueError, KeyError, TypeError):
             raise TicketError("malformed ticket")
         if expires < time.time():
@@ -124,7 +132,16 @@ class TicketSigner:
             raise TicketError("wrong scope")
         if not user_id:
             raise TicketError("no subject")
-        return Ticket(user_id=user_id, roles=roles, scope=granted, expires_at=expires)
+        if credential_id is not None:
+            # Re-check the minting credential on every use: a revoked/disabled
+            # token, or one now belonging to someone else, invalidates the ticket.
+            rec = token_store.get(credential_id)
+            if rec is None or rec.disabled or rec.user_id != user_id:
+                raise TicketError("credential revoked")
+            current = set(rec.roles or ("developer",))
+            roles = tuple(r for r in roles if r in current)
+        return Ticket(user_id=user_id, roles=roles, scope=granted, expires_at=expires,
+                      credential_id=credential_id)
 
 
 signer = TicketSigner()

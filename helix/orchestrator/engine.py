@@ -727,6 +727,10 @@ class Orchestrator:
 
         Mutating capabilities are always serialised; the default parallelism of
         one keeps ordering deterministic. Callers may raise it for read-only work.
+
+        Status (BUG-038): not called by the production loop (``_drive`` runs a
+        fixed phase sequence); it is an extension seam exercised by
+        ``tests/test_codra_lifecycle.py``. Kept, not removed, on purpose.
         """
         results: list[AgentResult] = []
         mutations = [c for c in capabilities if c in
@@ -751,10 +755,16 @@ class Orchestrator:
         """Execute any remaining plan tasks in dependency order.
 
         Tasks already completed by the fixed phase sequence are not repeated.
+
+        Status (BUG-038): not called by the production loop; plan tasks are
+        informational there. Bounded: every round finishes at least one task,
+        and the round count is additionally capped at the number of tasks.
         """
         graph = TaskGraph.from_plan(run)
         executed = 0
-        while True:
+        rounds_left = len(graph.records) + 1
+        while rounds_left > 0:
+            rounds_left -= 1
             ready = [t for t in graph.ready() if t.capability not in
                      {r.capability for r in run.agent_tasks if r.status == "succeeded"}]
             if not ready:
@@ -1218,8 +1228,16 @@ class Orchestrator:
         gate_reasons = self._gate_reasons(run)
         gate_ok = not gate_reasons
         if gate_reasons:
-            run.notes.append("Quality gate refused COMPLETED: " + ", ".join(gate_reasons))
-        proposed = "completed" if gate_ok else "failed"
+            run.notes.append("Quality gate refused COMPLETED (full verification): "
+                             + ", ".join(gate_reasons))
+        state, explanation = self._classify_verification(run, gate_ok)
+        run.verification_state, run.verification_explanation = state, explanation
+        run.notes.append(f"Verification state: {state} — {explanation}")
+        # COMPLETED for full verification, and for PARTIALLY_VERIFIED runs whose
+        # only gap is evidence that could not be gathered (no browser): every
+        # check that *could* run passed. The state is always reported alongside,
+        # so partial verification is never presented as full verification.
+        proposed = "completed" if state in ("VERIFIED", "PARTIALLY_VERIFIED") else "failed"
         # One terminal transition per run, arbitrated deterministically. A
         # cancellation requested while this decision was being made wins, so a
         # cancelled run can never be reported as completed.
@@ -1233,6 +1251,63 @@ class Orchestrator:
                         else (Phase.CANCELLED if run.status == RunStatus.CANCELLED
                               else Phase.FAILED),
                         run.verification.summary if run.verification else "")
+
+    @staticmethod
+    def _classify_verification(run: RunState, gate_ok: bool) -> tuple[str, str]:
+        """Pure: map the run's evidence to VERIFIED / PARTIALLY_VERIFIED / FAILED / BLOCKED.
+
+        * VERIFIED — the full completion gate passed with a rendered-DOM
+          observation and a ``verified`` verdict.
+        * PARTIALLY_VERIFIED — every check that could run passed, but some
+          evidence was unavailable (no browser, or the verifier said
+          ``partial``). A missing browser alone never yields FAILED (BUG-011).
+        * FAILED — real negative evidence: failing tests, unhealthy runtime,
+          open blocker/major findings, or requirements MISSING/INCORRECT.
+        * BLOCKED — no verification evidence could be gathered at all.
+        """
+        obs = run.latest_observation()
+        dom_observed = bool(obs is not None and not obs.error)
+        tests = run.tests[-1] if run.tests else None
+        verdict = run.verification.verdict if run.verification else None
+        if gate_ok:
+            if dom_observed and verdict == "verified":
+                return "VERIFIED", "All completion conditions passed with rendered-page evidence."
+            gaps = []
+            if not dom_observed:
+                gaps.append("no browser observation (rendering not verified)")
+            if verdict != "verified":
+                gaps.append(f"verifier verdict '{verdict}'")
+            return "PARTIALLY_VERIFIED", "Completion gate passed; " + "; ".join(gaps) + "."
+        if tests is None and not dom_observed:
+            return "BLOCKED", "No tests ran and no browser observation was available."
+        if run.runtime.health != "healthy":
+            return "FAILED", f"The application runtime is '{run.runtime.health}'."
+        if tests is None or tests.failed > 0:
+            return "FAILED", f"{tests.failed if tests else 'no'} test(s) failed."
+        open_f = run.open_findings()
+        serious = [f for f in open_f if f.severity in ("blocker", "major")]
+        if serious:
+            return "FAILED", f"{len(serious)} open blocker/major finding(s)."
+        if verdict not in ("verified", "partial"):
+            return "FAILED", f"Verifier verdict is '{verdict or 'none'}'."
+        if run.last_policy_decision in ("fail", "stop_unfixable"):
+            return "FAILED", f"Policy decision '{run.last_policy_decision}'."
+        report = run.missing_piece_reports[-1] if run.missing_piece_reports else None
+        negative = [a for a in (report.assessments if report else [])
+                    if a.status in ("MISSING", "INCORRECT", "PARTIALLY_SATISFIED")
+                    and a.severity in ("blocker", "major")]
+        if negative:
+            return "FAILED", f"{len(negative)} critical requirement(s) missing or incorrect."
+        if dom_observed:
+            # With a real observation, an unmet gate is a real shortfall.
+            return "FAILED", "Rendered-page evidence did not meet the completion gate."
+        unverifiable = [a for a in (report.assessments if report else [])
+                        if a.status == "UNVERIFIABLE"]
+        return ("PARTIALLY_VERIFIED",
+                f"Runtime healthy and {tests.passed} test(s) passed via static analysis; "
+                f"{len(unverifiable)} requirement(s) could not be verified because no "
+                "browser observation was available (install Chromium for Playwright to "
+                "verify rendering).")
 
     @staticmethod
     def _quality_gate(run: RunState) -> bool:
@@ -1368,6 +1443,7 @@ class Orchestrator:
             bus.publish("run.finished", run.id, status=run.status.value, phase=run.phase.value,
                         iterations=run.iteration,
                         verdict=run.verification.verdict if run.verification else None,
+                        verification_state=run.verification_state,
                         user_id=run.owner_id,
                         cancel_reason=run.cancel_reason,
                         duration_s=round((run.finished_at - (run.created_at or run.finished_at)), 1))

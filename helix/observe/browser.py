@@ -21,6 +21,47 @@ from typing import Any, Iterator
 
 from ..schemas import Observation, ObservedNode, TestCase
 
+
+def chromium_args(*extra: str) -> list[str]:
+    """Launch flags for the observation browser (BUG-027).
+
+    Chromium's own sandbox stays ON. ``--no-sandbox`` is added only where
+    Chromium cannot start sandboxed at all: running as root on Linux (typical
+    containers), or when the operator explicitly sets
+    ``HELIX_BROWSER_NO_SANDBOX=1``. Windows and normal user accounts keep it.
+    """
+    import os
+    args = ["--disable-dev-shm-usage", *extra]
+    as_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    if as_root or os.environ.get("HELIX_BROWSER_NO_SANDBOX", "").strip() in ("1", "true", "yes"):
+        args.insert(0, "--no-sandbox")
+    return args
+
+
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+
+
+def _confine_to_loopback(ctx: Any) -> None:
+    """Generated pages may only reach the local preview server.
+
+    Model-generated code runs in this browser; without routing it could reach
+    the internet or LAN services (BUG-027). Generated apps load no remote
+    assets, so anything that is not loopback (or data:/blob:) is aborted and
+    shows up as a network failure in the observation.
+    """
+    from urllib.parse import urlsplit
+
+    def _route(route: Any) -> None:
+        url = route.request.url
+        scheme = url.split(":", 1)[0].lower()
+        if scheme in ("data", "blob", "about"):
+            return route.continue_()
+        host = (urlsplit(url).hostname or "").lower()
+        if host in _LOOPBACK_HOSTS:
+            return route.continue_()
+        return route.abort("blockedbyclient")
+    ctx.route("**/*", _route)
+
 VIEWPORTS: dict[str, tuple[int, int]] = {
     "desktop": (1440, 900),
     "tablet": (834, 1112),
@@ -264,7 +305,7 @@ def available(force: bool = False) -> tuple[bool, str]:
         return (False, "probe must run off the event loop")
     try:
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+            browser = pw.chromium.launch(args=chromium_args())
             version = browser.version
             browser.close()
         _AVAILABILITY = (True, f"chromium {version} ready")
@@ -287,13 +328,14 @@ def page_session(viewport: str = "desktop",
     console_errors: list[str] = []
     net_failures: list[str] = []
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage",
-                                           "--disable-gpu", "--force-color-profile=srgb"])
+        browser = pw.chromium.launch(args=chromium_args("--disable-gpu",
+                                                        "--force-color-profile=srgb"))
         key = _register_session(browser, cancel=cancel)
         try:
             _checkpoint(cancel)
             ctx = browser.new_context(viewport={"width": width, "height": height},
                                       device_scale_factor=1, ignore_https_errors=True)
+            _confine_to_loopback(ctx)
             page = ctx.new_page()
             page.on("console", lambda m: console_errors.append(f"{m.type}: {m.text}"[:300])
                     if m.type in ("error",) else None)

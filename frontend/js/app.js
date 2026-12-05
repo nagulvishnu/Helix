@@ -195,7 +195,8 @@
         return `Verification completed — verdict ${n(p.report?.verdict)}, `
           + `confidence ${pct(p.report?.confidence)}.`;
       case 'run.finished':
-        return `Run ${n(p.status)} after ${n(p.iterations)} iteration(s) in ${n(p.duration_s)}s.`;
+        return `Run ${n(p.status)} after ${n(p.iterations)} iteration(s) in ${n(p.duration_s)}s`
+          + (p.verification_state ? ` — ${String(p.verification_state).replace('_', ' ').toLowerCase()}.` : '.');
       case 'run.error':
         return `Run error at phase ${n(p.phase)} — ${n(p.error)}`;
       default: return null;
@@ -228,8 +229,10 @@
     }
     if (ev.type === 'checkpoint.raised') toast('Approval required — see the conversation header.');
     if (ev.type === 'run.finished') {
-      toast(`Run ${ev.payload.status} — ${ev.payload.verdict || ev.payload.phase}`,
-            ev.payload.status === 'completed' ? 'good' : 'bad');
+      const vs = ev.payload.verification_state;
+      toast(`Run ${ev.payload.status} — ${vs ? vs.replace('_', ' ').toLowerCase()
+                                              : (ev.payload.verdict || ev.payload.phase)}`,
+            ev.payload.status !== 'completed' ? 'bad' : (vs === 'PARTIALLY_VERIFIED' ? '' : 'good'));
     }
     renderActivity();
   }

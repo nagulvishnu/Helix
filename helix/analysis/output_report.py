@@ -28,6 +28,10 @@ def build_output_report(run: RunState, failure: dict[str, Any] | None = None
     responsive.pop("screenshot", None)
 
     runtime = {
+        # Whether a real browser rendered the page this iteration. Consumers
+        # (missing-piece analysis) must not read "absent from the DOM" into
+        # an observation that never happened (BUG-011).
+        "dom_observed": bool(obs is not None and not obs.error),
         "health": run.runtime.health,
         "running": run.runtime.running,
         "url": run.runtime.url,

@@ -585,6 +585,11 @@ class RunState(BaseModel):
     # gated on it (a loop that exits on stop_*/fail must never be reported
     # as COMPLETED just because the verifier is lenient).
     last_policy_decision: str | None = None
+    # User-facing verification outcome, set when the run reaches a terminal
+    # state: VERIFIED | PARTIALLY_VERIFIED | FAILED | BLOCKED (None while
+    # running or when cancelled). Additive field; older stored runs load as None.
+    verification_state: str | None = None
+    verification_explanation: str = ""
     last_policy_reason: str = ""
 
     # ---- cancellation & provenance ---------------------------------------
@@ -662,6 +667,10 @@ class ConversationMessage(BaseModel):
     at: float = Field(default_factory=now)
     run_id: str | None = None
     meta: dict[str, Any] = Field(default_factory=dict)
+    #: Who wrote this message. Set by the server only: everything posted
+    #: through the API is ``client`` (a browser-written note), so a client can
+    #: never pass off text as a model or server answer (BUG-035).
+    source: Literal["client", "server"] = "client"
 
 
 class Conversation(BaseModel):

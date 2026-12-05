@@ -38,6 +38,11 @@ finding that was repaired and re-observed.
 python3 -m helix              # control centre on http://127.0.0.1:8080
 ```
 
+Requires **Python 3.11 or newer** (declared in `pyproject.toml`; the test suite is run on
+3.11). `requirements.txt` lists the supported lower bounds and `requirements.lock.txt` a
+known-good set of exact versions. Without Chromium for Playwright, runs still complete but
+are reported as `PARTIALLY_VERIFIED` (rendering is not verified) — see *The completion gate*.
+
 The control plane binds **loopback only** by default. It performs file reads, starts and
 stops OS processes, holds provider credentials and proxies the preview — widening the bind
 address is a deliberate act (`HELIX_HOST`), and doing so with the development `local` auth
@@ -161,7 +166,7 @@ capability → agent, so adding a capability never changes the orchestrator:
 | Intelligence | `requirements`, `reference_analysis`, `architecture`, `planning`, `repo_intelligence` |
 | Engineering | `coding`, `editing`, `debugging` |
 | Runtime | `execution`, `browser_observation`, `testing` |
-| Quality | `visual_analysis`, `comparison`, `verification` |
+| Quality | `visual_analysis`, `comparison`, `missing_piece_analysis`, `verification` |
 
 ### Model selection
 
@@ -247,6 +252,8 @@ without running script — the SSE stream, a screenshot, the preview iframe — 
 `artifacts`, `preview:<project>`), with a 90 s / 300 s / 900 s TTL. A ticket establishes
 *who*, never *what*: ownership is still checked on every request. Set `HELIX_TICKET_SECRET`
 for multi-process deployments, otherwise the key is per-process and tickets die on restart.
+A ticket minted with an API token records that token's id and is re-checked on every use, so
+revoking or disabling the token invalidates its outstanding tickets immediately.
 
 ### Bring your own key
 
@@ -305,19 +312,70 @@ are checkpointed but never rewritten.
 * The workspace jail rejects traversal, absolute paths and symlink escapes, enforces the
   extension and size caps and the per-run file budget (`max_files_touched`), and keeps
   bounded backups on every overwrite and delete.
-* Credentials live in `data/secrets.json` or the environment and are never serialised to the
-  frontend — only `configured` and a masked fingerprint. Every bus event and persisted event
-  is redacted. A provider `base_url` must be a public http(s) host; loopback, link-local and
-  cloud-metadata addresses are refused, which closes the credential-overwrite → exfiltration
-  path.
+* Credentials live in `data/secrets.json` / `data/user_secrets.json` or the environment and
+  are never serialised to the frontend — only `configured` and a masked fingerprint. Both
+  files are **encrypted at rest** (Fernet: AES-128-CBC + HMAC-SHA256, `cryptography`
+  package). The key comes from `HELIX_SECRET_KEY` when set (recommended: it is then never on
+  disk), otherwise from a generated `data/secret.key` (0600) — in that case anyone who can
+  read the whole data directory can decrypt, so back up `data/secret.key` together with the
+  stores and keep the directory private. Stores from earlier releases are re-encrypted in
+  place on first use. A store that cannot be decrypted (lost key, tampering) is never
+  overwritten: lookups treat it as empty and writes fail with `503
+  credential_store_unavailable`. `python -m helix --check-config` reports the state. Every bus event and persisted event
+  is redacted. A provider `base_url` must be a public http(s) host: every spelling of a
+  loopback, private, link-local or cloud-metadata address (decimal, hex, octal, short forms,
+  IPv4-mapped IPv6) is refused, as is a hostname that resolves to one. Requests to a
+  user-supplied base URL resolve the name once, refuse non-public answers and connect to that
+  checked address (no DNS-rebinding window, no redirects), and provider error bodies are never
+  echoed — only a provider's JSON `error.message`.
+* The observation browser keeps Chromium's sandbox on (it is disabled only when running as
+  root, where Chromium cannot sandbox, or with `HELIX_BROWSER_NO_SANDBOX=1`) and can reach
+  loopback only: generated pages cannot call the internet or the LAN.
+
+### Terminal security
+
+The IDE terminal is **disabled by default** and `POST /api/projects/{id}/terminal/exec`
+answers `503 terminal_disabled`. CODRA has no verified OS-level sandbox for commands typed in
+a browser, and an allowlist plus a working-directory check is not one, so it does not run
+them. Everything else in the IDE (files, diffs, AI chat, runs, preview) works without it;
+`GET /api/terminal/status` returns the reason shown in the UI.
+
+A single local operator may opt in with `HELIX_TERMINAL=host`. This is accepted only with
+`local` auth on a loopback bind, and is refused in `token`/`oidc` deployments. It is an
+**unsandboxed host shell**: commands run as your user with the command allowlist, a
+working directory that must resolve inside the project, a scrubbed environment (no provider
+keys or tokens), a 30-second timeout and process-group cleanup. It can still read any file
+your account can read. Do not enable it on a shared machine.
+
+### Host and origin checks
+
+Every request must name this server in its `Host` header (loopback names, plus anything in
+`HELIX_ALLOWED_HOSTS`); anything else gets `421`, which defeats DNS rebinding. State-changing
+API requests (`POST`/`PUT`/`PATCH`/`DELETE`) with a foreign `Origin`, `Origin: null`, or
+`Sec-Fetch-Site: cross-site` get `403`, so a page on another site (or a sandboxed preview)
+cannot drive the API with the user's local session. Add extra trusted origins with
+`HELIX_ALLOWED_ORIGINS`.
 
 ### The completion gate
 
-`COMPLETED` requires **all** of: the policy's last decision was `complete`; the verifier's
+The full gate requires **all** of: the policy's last decision was `complete`; the verifier's
 verdict is `verified` or `partial`; the latest test report has zero failures; the runtime is
-healthy; and no blocker/major finding is open. Anything else is `FAILED` with the reason
-recorded on the run. The gate is a pure predicate over the run's evidence precisely so it
-can be tested arm by arm — `tests/test_quality_gate.py` does that for every refusal.
+healthy; no blocker/major finding is open; and no critical requirement is unresolved. The
+gate is a pure predicate over the run's evidence, so it can be tested arm by arm;
+`tests/test_quality_gate.py` does that for every refusal.
+
+Every finished run also carries a `verification_state` and an explanation:
+
+| State | Meaning | Run status |
+| --- | --- | --- |
+| `VERIFIED` | Full gate passed with a rendered-page (browser) observation and a `verified` verdict | `completed` |
+| `PARTIALLY_VERIFIED` | Every check that could run passed, but some evidence was unavailable — typically no browser, so rendering was checked only by static source analysis | `completed` |
+| `FAILED` | Real negative evidence: failing tests, unhealthy runtime, open blocker/major findings, or requirements missing/incorrect | `failed` |
+| `BLOCKED` | No verification evidence could be gathered at all | `failed` |
+
+A missing browser on its own never produces `FAILED`. Without a browser, a component found
+in the source is `UNVERIFIABLE`, never `MISSING`; a component absent from the source is still
+`MISSING`.
 
 ### Persistence, readiness and shutdown
 
@@ -356,7 +414,13 @@ database — so a restart never strands a run in `RUNNING`.
 | `HELIX_GIT_CHECKPOINTS`, `HELIX_AUTO_ROLLBACK`, `HELIX_REGRESSION_SCORE_DROP` | on, on, `0.05` | Checkpoint and rollback behaviour. |
 | `HELIX_SHUTDOWN_{GRACE_S,CANCEL_RUNS,STOP_RUNTIMES}` | `20`, on, on | Graceful shutdown. |
 | `HELIX_ALLOW_SHELL` | `0` | Permit `sh`/`bash`/`powershell`/`cmd`. |
+| `HELIX_SECRET_KEY` | — | Key (or passphrase) for credential encryption at rest; default: generated `data/secret.key`. |
+| `HELIX_TERMINAL` | `disabled` | `host` = unsandboxed IDE terminal for a single local operator (see *Terminal security*). |
+| `HELIX_ALLOWED_HOSTS` | — | Extra `Host` names accepted besides loopback (e.g. a reverse-proxy name). |
+| `HELIX_ALLOWED_ORIGINS` | — | Extra origins allowed to make state-changing API calls. |
 | `HELIX_BROWSER` | `1` | Real browser observation. |
+| `HELIX_BROWSER_NO_SANDBOX` | `0` | Launch Chromium with `--no-sandbox` (only where it cannot sandbox). |
+| `HELIX_DEMO_USE_REAL_DATA` | `0` | Let `scripts/demo_run.py` use the real data directory (default: a temp dir). |
 | `HELIX_ROUTING_POLICY` | `balanced` | `quality`, `balanced`, `economy`. |
 
 ---
@@ -364,12 +428,18 @@ database — so a restart never strands a run in `RUNNING`.
 ## Tests
 
 ```bash
-python3 -m pytest                    # 450 tests, ~2 min, no network and no real browser
-node --test frontend/tests/frontend.test.mjs   # 11 control-centre tests
+python3 -m pytest                    # backend suite: no network, no real browser
+npm test                             # frontend unit tests (node --test)
+npx playwright test --workers=1      # IDE browser checks (needs Chromium; starts the server)
 ```
 
-Current state: **466 passed, 1 skipped**. The skip is a symlink-escape test that needs
-platform symlink privileges (absent on this Windows host), not a behavioural gap.
+Last verified run (2026-12-05, CPython 3.11.2, Linux): **678 passed, 0 skipped** backend;
+**20/20** frontend. Playwright was not run in that environment (Chromium could not be
+downloaded). Symlink tests are skipped on Windows hosts without symlink privileges.
+`tests/test_repair_regressions.py` and `tests/test_repair_ai_chat.py` hold the regression
+tests for the repaired defects; the AI-chat tests use **stub providers** (no real model).
+`.github/workflows/ci.yml` (Linux and Windows, Python 3.11 and 3.12) is provided but has
+**not yet been executed**; treat it as untested until its first green run.
 
 | Area | Files | Covers |
 | --- | --- | --- |
@@ -389,7 +459,8 @@ platform symlink privileges (absent on this Windows host), not a behavioural gap
 | Bring your own key | `test_byok.py` | Owner-scoped credentials, persistence across restart, per-user routing and circuit isolation, cross-provider failover on quota, spend cap, exhaustion message |
 | Streaming & ops | `test_stream_isolation.py`, `test_readiness_shutdown.py`, `test_jobs_seam.py` | SSE per-principal isolation, draining, graceful shutdown, job seam |
 
-`scripts/demo_run.py` is the end-to-end driver (it starts a real server and a real browser).
+`scripts/demo_run.py` is the headless end-to-end driver. It uses a temporary data directory
+unless `HELIX_DEMO_USE_REAL_DATA=1`.
 
 ---
 
@@ -414,7 +485,16 @@ ownership.
 | `POST/DELETE` | `/api/me/providers/{provider}/credentials` | Store or remove **your own** provider key (bring your own key) |
 | `GET/POST` | `/api/projects` | List and create projects |
 | `GET/DELETE` | `/api/projects/{project_id}` | Inspect or delete a project |
-| `GET` | `/api/projects/{project_id}/file` | Read a file inside the workspace jail |
+| `GET` | `/api/projects/{project_id}/file` | Read a whole file with its sha256; binary/oversized files are `editable: false` with no content |
+| `POST/DELETE` | `/api/projects/{project_id}/file` | Write (with optional `expected_sha256`, 409 when stale) or delete (`recursive` for folders) |
+| `POST` | `/api/projects/{project_id}/file/{rename,copy,mkdir}` | Byte-preserving rename/copy (409 if the target exists), create folder |
+| `GET` | `/api/projects/{project_id}/files` | Bounded file tree |
+| `POST` | `/api/projects/{project_id}/ai/chat` | IDE assistant; `503 no_model_available` without an external model, classified provider errors otherwise |
+| `GET/POST` | `/api/projects/{project_id}/ai/diff` | List / create review-before-apply diff sets |
+| `POST` | `/api/projects/{project_id}/ai/diff/{accept,reject}` | Apply (hash-checked, checkpointed, single-use) or discard proposed changes |
+| `GET` | `/api/terminal/status` | Whether the terminal is enabled, and why not |
+| `POST` | `/api/projects/{project_id}/terminal/{exec,stop}` | Terminal (disabled by default, see *Terminal security*) |
+| `GET/POST/PATCH/DELETE` | `/api/projects/{project_id}/conversations` · `/api/conversations/{id}[/messages]` | Project conversations |
 | `POST` | `/api/projects/{project_id}/runtime/{action}` | start · restart · stop the app process |
 | `GET` | `/api/projects/{project_id}/checkpoints` | Project checkpoint index |
 | `GET` | `/api/runs` | Run history |
@@ -429,7 +509,7 @@ ownership.
 | `POST` | `/api/tickets` | Mint a scoped read ticket |
 | `GET` | `/preview/{project_id}/{path}` | Proxied preview of the generated application |
 | `GET` | `/preview-t/{ticket}/{project_id}/{path}` | Same, authenticated by ticket (used by the iframe) |
-| `GET` | `/static/…` · `/` | Control-centre shell (public by design; every API call still needs a principal) |
+| `GET` | `/static/{js,monaco}/…` · `/static/styles.css` · `/` | Control-centre shell assets only (public by design; every API call still needs a principal) |
 
 ---
 

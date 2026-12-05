@@ -10,6 +10,20 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# The demo is a smoke driver, not a user action: by default it runs against a
+# throwaway data/workspace directory so it never writes into (or registers a
+# project in) the real installation (BUG-040). Set HELIX_DEMO_USE_REAL_DATA=1
+# to deliberately run against the configured installation instead.
+import os                                             # noqa: E402
+import tempfile                                       # noqa: E402
+
+if os.environ.get("HELIX_DEMO_USE_REAL_DATA", "").strip() not in ("1", "true", "yes"):
+    _demo_tmp = Path(tempfile.mkdtemp(prefix="codra-demo-"))
+    os.environ["HELIX_DATA_DIR"] = str(_demo_tmp / "data")
+    os.environ["HELIX_WORKSPACES_DIR"] = str(_demo_tmp / "workspaces")
+    print(f"demo: using temporary data directory {_demo_tmp} "
+          "(set HELIX_DEMO_USE_REAL_DATA=1 to use the real installation)")
+
 from helix import store                              # noqa: E402
 from helix.bus import bus                            # noqa: E402
 from helix.config import WORKSPACES_DIR              # noqa: E402

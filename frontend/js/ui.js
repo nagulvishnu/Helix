@@ -107,18 +107,21 @@ const UI = (() => {
     return html;
   }
 
-  /** Tiny, safe syntax tint for code blocks: escape first, then tag tokens only. */
+  /** Tiny, safe syntax tint for code blocks.
+   *  Tokenise the *raw* source, then escape every piece. Escaping first (the
+   *  old order) let the comment/number patterns match inside entities such as
+   *  `&#39;`, which then rendered literally (BUG-036). */
   function highlightCode(src) {
-    const text = esc(src || '');
-    const re = /(\/\/[^\n]*|#[^\n]*)|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)|\b(const|let|var|function|return|if|else|for|while|class|def|import|from|async|await|new|true|false|None|True|False|null|public|private|export|SELECT|INSERT|UPDATE)\b|\b(\d+(?:\.\d+)?)\b/g;
+    const text = String(src || '');
+    const re = /(\/\/[^\n]*|#[^\n]*)|("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`)|\b(const|let|var|function|return|if|else|for|while|class|def|import|from|async|await|new|true|false|None|True|False|null|public|private|export|SELECT|INSERT|UPDATE)\b|\b(\d+(?:\.\d+)?)\b/g;
     let out = '', last = 0, m;
     while ((m = re.exec(text)) !== null) {
-      out += text.slice(last, m.index);
+      out += esc(text.slice(last, m.index));
       const cls = m[1] ? 'c' : m[2] ? 's' : m[3] ? 'k' : 'n';
-      out += `<span class="tok-${cls}">${m[0]}</span>`;
+      out += `<span class="tok-${cls}">${esc(m[0])}</span>`;
       last = re.lastIndex;
     }
-    return out + text.slice(last);
+    return out + esc(text.slice(last));
   }
 
   return { esc, $, $$, clock, ago, dur, pct, num, bytes, titleCase, modelTag, scoreColour,

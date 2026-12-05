@@ -173,7 +173,9 @@ class TesterAgent(Agent):
                          f"no [data-helix-component=\"{ctype}\"] found via {channel_note}")))
             if not ok:
                 findings.append(Finding(
-                    kind="test_failure", severity="major" if channel == "dom" else "minor",
+                    # Static analysis that positively finds no such component is
+                    # real evidence of absence; it is as severe as a DOM miss (BUG-025).
+                    kind="test_failure", severity="major",
                     title=f"Structural test failed: '{ctype}' not rendered",
                     detail=(f"The specification requires a {ctype} component but it was not found "
                             f"via {channel_note}."),
