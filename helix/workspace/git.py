@@ -98,6 +98,11 @@ def _run_git(root: Path | str, *args: str, index_file: Path | str | None = None,
            if k in os.environ}
     env["GIT_TERMINAL_PROMPT"] = "0"
     env.setdefault("HOME", str(p))
+    # Helix's own git calls must not execute anything the repository (or the
+    # operator's global config) supplies: no hooks, no fsmonitor command, and
+    # no global/system config (which could set either). See BUG-041.
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
     if index_file is not None:
         idx = Path(index_file).resolve()
         try:
@@ -107,9 +112,9 @@ def _run_git(root: Path | str, *args: str, index_file: Path | str | None = None,
                 "a temporary git index must live inside the workspace .helix directory"),
                 exit_code=126)
         env["GIT_INDEX_FILE"] = str(idx)
-    prefix: list[str] = []
+    prefix: list[str] = ["-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false"]
     if identity is not None:
-        prefix = ["-c", f"user.name={identity[0]}", "-c", f"user.email={identity[1]}"]
+        prefix += ["-c", f"user.name={identity[0]}", "-c", f"user.email={identity[1]}"]
     try:
         proc = subprocess.run(["git", *prefix, *args], cwd=str(p), capture_output=True,
                               text=True, timeout=GIT_TIMEOUT_S, env=env, shell=False,

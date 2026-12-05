@@ -21,7 +21,22 @@ def _preflight() -> list[str]:
     return settings.startup_errors()
 
 
+def _secrets_line() -> str:
+    """One honest line on credential storage (never any secret material)."""
+    from . import config, secretbox
+    st = secretbox.status([config.SECRETS_PATH, config.DATA_DIR / "user_secrets.json"],
+                          config.DATA_DIR)
+    if not st["encryption_available"]:
+        return ("WARNING: not encrypted at rest — install the 'cryptography' package "
+                "(pip install -r requirements.txt)")
+    files = ", ".join(f"{k}={v}" for k, v in st["files"].items())
+    return f"encrypted at rest (key: {st['key_source']}; {files})"
+
+
 def main() -> None:
+    if sys.version_info < (3, 11):
+        # Declared floor (pyproject.toml): fail with a clear message, not a SyntaxError.
+        sys.exit(f"helix: Python 3.11 or newer is required (found {sys.version.split()[0]})")
     parser = argparse.ArgumentParser(prog="helix", description="Helix control centre")
     parser.add_argument("--host", default=settings.host,
                         help="bind address (default 127.0.0.1 — widen deliberately)")
@@ -49,6 +64,8 @@ def main() -> None:
         print(f"  database      {settings.database_url.split('://')[0]}")
         print(f"  rate limits   {'enabled' if settings.rate_limits.enabled else 'disabled'}")
         print(f"  checkpoints   {'enabled' if settings.checkpoints.enabled else 'disabled'}")
+        print(f"  terminal      {'enabled (unsandboxed host shell)' if settings.terminal_policy()[0] else 'disabled'}")
+        print(f"  secrets       {_secrets_line()}")
         return
 
     import uvicorn
@@ -56,6 +73,7 @@ def main() -> None:
     print(f"▸ Helix on http://{args.host}:{args.port}  (workspaces: open the UI to create one)")
     print(f"  environment={settings.environment} auth={settings.auth.mode} "
           f"rate_limits={'on' if settings.rate_limits.enabled else 'off'}")
+    print(f"  secrets: {_secrets_line()}")
     uvicorn.run("helix.api.app:app", host=args.host, port=args.port,
                 reload=args.reload, log_level=args.log_level,
                 # Graceful shutdown: stop accepting connections, let in-flight

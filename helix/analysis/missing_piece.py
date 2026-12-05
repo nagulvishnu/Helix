@@ -34,6 +34,15 @@ def _hex_from(record: RequirementRecord) -> str | None:
     return found.group(0) if found else None
 
 
+def _static_case(output: OutputAnalysisReport, component: str) -> dict[str, Any] | None:
+    """The tester's static structural test case for ``component``, if one ran."""
+    needle = f"'{component}'"
+    for case in output.tests.get("cases") or []:
+        if str(case.get("kind", "")).endswith(":static") and needle in str(case.get("name", "")):
+            return case
+    return None
+
+
 def _assess(record: RequirementRecord, output: OutputAnalysisReport
             ) -> tuple[str, list[dict[str, Any]], str, str, float]:
     """Return (status, evidence, difference, correction, confidence)."""
@@ -49,6 +58,43 @@ def _assess(record: RequirementRecord, output: OutputAnalysisReport
                 "Restore a healthy runtime before re-assessing this requirement.", 0.9)
 
     category = record.category
+    # Without a browser observation there is no DOM to be absent from. A
+    # component the static source analysis found is UNVERIFIABLE (present in
+    # source, rendering unconfirmed) — never MISSING (BUG-011). A component the
+    # static analysis positively did not find is still MISSING, on that evidence.
+    dom_observed = output.runtime.get("dom_observed", True)
+    if category == "component" and not dom_observed:
+        if subject.startswith("-"):
+            return ("UNVERIFIABLE", [{"kind": "unmeasured", "property": "dom",
+                                      "component": subject[1:]}],
+                    "No browser observation: the absence of an excluded component "
+                    "cannot be confirmed.",
+                    "Install a browser (python -m playwright install chromium) to verify.",
+                    0.3)
+        static = _static_case(output, subject)
+        if static is not None and static.get("status") == "passed":
+            return ("UNVERIFIABLE",
+                    [{"kind": "static_source", "component": subject, "present": True,
+                      "test": static.get("name")}],
+                    f"'{subject}' is present in the generated source; its rendering was "
+                    "not verified because no browser observation was available.",
+                    "Install a browser (python -m playwright install chromium) to verify "
+                    "rendering.", 0.5)
+        if static is not None:
+            return ("MISSING",
+                    [{"kind": "static_source", "component": subject, "present": False,
+                      "test": static.get("name")}],
+                    f"No [data-helix-component=\"{subject}\"] was found in the generated "
+                    "source (static analysis).",
+                    f"Add a '{subject}' component to the generated application.", 0.75)
+        return ("UNVERIFIABLE", [{"kind": "unmeasured", "property": "dom",
+                                  "component": subject}],
+                "Neither a browser observation nor a static structural test covered "
+                f"'{subject}'.", "Re-run verification with a browser available.", 0.2)
+    if category == "layout" and not dom_observed:
+        return ("UNVERIFIABLE", [{"kind": "unmeasured", "property": "geometry"}],
+                "Layout positions need a rendered page; no browser observation was "
+                "available.", "Install a browser to measure layout.", 0.3)
     if category == "component":
         if subject.startswith("-"):
             name = subject[1:]

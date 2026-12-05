@@ -642,8 +642,11 @@ def _wrap(cmp: ComponentSpec, inner: str, tag: str = "section", cls: str = "") -
 
 
 def r_navbar(cmp: ComponentSpec, spec: ProjectSpec, d: dict[str, Any]) -> str:
+    # Hoisted out of the f-string: a backslash inside a replacement field is a
+    # SyntaxError before Python 3.12 (PEP 701), which broke startup on 3.11.
+    current = ' aria-current="page"'
     links = "".join(
-        f'<a href="#{e(_slug(l))}"{" aria-current=\"page\"" if i == 0 else ""}>{e(l)}</a>'
+        f'<a href="#{e(_slug(l))}"{current if i == 0 else ""}>{e(l)}</a>'
         for i, l in enumerate(cmp.props.get("links", d["nav"])))
     initials = "".join(w[0] for w in spec.title.split()[:2]).upper() or "AP"
     return _wrap(cmp, f"""  <div class="navbar-inner">

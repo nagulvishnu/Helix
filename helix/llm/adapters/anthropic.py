@@ -5,6 +5,8 @@ from typing import Any
 
 import httpx
 
+from .. import netguard
+
 from ...schemas import ModelCard
 from ...secrets import secrets
 from ..base import ErrorKind, LLMRequest, LLMResponse, ProviderAdapter, ProviderError
@@ -52,17 +54,20 @@ class AnthropicAdapter(ProviderAdapter):
         headers = {"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
         started = time.time()
         try:
-            with httpx.Client(timeout=request.timeout_s) as client:
+            with netguard.client(request.timeout_s, guarded=secrets.base_url_is_user_supplied(self.name, user_id)) as client:
                 r = client.post(f"{self.base_url(user_id)}/messages", json=body, headers=headers)
             if r.status_code >= 400:
                 raise ProviderError(map_status(r.status_code, r.text),
-                                    f"anthropic HTTP {r.status_code}: {r.text[:300]}",
+                                    f"anthropic HTTP {r.status_code}: {netguard.safe_error_detail(r)}",
                                     self.name, model.id, r.status_code)
             data = r.json()
         except ProviderError:
             raise
         except httpx.TimeoutException as exc:
             raise ProviderError(ErrorKind.TIMEOUT, str(exc), self.name, model.id)
+        except netguard.UnsafeDestination:
+            raise ProviderError(ErrorKind.NETWORK, f"{self.name}: base URL resolves to a "
+                                "non-public address; request refused", self.name, model.id)
         except httpx.HTTPError as exc:
             raise ProviderError(ErrorKind.NETWORK, str(exc), self.name, model.id)
         except Exception as exc:

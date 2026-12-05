@@ -1,0 +1,87 @@
+# CODRA continuous integration (RM-08).
+#
+# Runs the backend suite on the declared Python floor (3.11) and a newer
+# release, on Linux and Windows (the primary developer platform), plus the
+# frontend unit tests. No provider keys are configured: every routed task uses
+# the deterministic engine, and no real browser is installed, so runs are
+# expected to report PARTIALLY_VERIFIED rather than VERIFIED.
+#
+# The Playwright IDE suite is a separate, manually triggered job (one worker),
+# because it downloads Chromium and is the heaviest check.
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      playwright:
+        description: "Also run the Playwright IDE suite (--workers=1)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: pytest (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.12"]
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      HELIX_BROWSER: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - name: Install dependencies (known-good versions)
+        run: python -m pip install -r requirements.lock.txt
+      - name: Configuration check
+        run: python -m helix --check-config
+      - name: Backend tests
+        run: python -m pytest -p no:cacheprovider
+
+  frontend:
+    name: frontend unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm test
+
+  playwright:
+    name: Playwright IDE suite (1 worker)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.playwright }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: python -m pip install -r requirements.lock.txt
+      - run: npm install --no-audit --no-fund
+      - run: npx playwright install --with-deps chromium
+      # playwright.config.js starts the server (webServer) with a temp data dir.
+      - run: npx playwright test --workers=1

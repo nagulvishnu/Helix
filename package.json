@@ -1,17 +1,15 @@
 {
   "name": "helix",
   "version": "1.0.0",
-  "description": "**An AI-native, multi-agent software engineering platform.** Helix takes a request — optionally with a screenshot or mockup — and runs a closed engineering loop until the software it builds actually works and actually looks right:",
-  "main": "playwright.config.js",
-  "directories": {
-    "test": "tests"
-  },
+  "description": "CODRA (Helix) development tooling: frontend unit tests and Playwright IDE checks.",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test frontend/tests/frontend.test.mjs frontend/tests/repair.test.mjs",
+    "test:e2e": "playwright test --workers=1"
   },
   "keywords": [],
   "type": "commonjs",
   "devDependencies": {
     "@playwright/test": "^1.65.2"
-  }
+  },
+  "private": true
 }

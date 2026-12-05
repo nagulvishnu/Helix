@@ -1,0 +1,36 @@
+# Packaging metadata for CODRA (repository: Helix).
+#
+# Python support: 3.11 and newer. The test suite was run on CPython 3.11.2 for
+# the repair; 3.12+ syntax is not used anywhere in the package (checked by
+# parsing every module with the 3.11 grammar). requirements.txt remains the
+# install list used by the README; dependencies below mirror it.
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codra-helix"
+version = "1.0.0"
+description = "CODRA: multi-agent software engineering platform with a browser IDE"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "pydantic>=2.7",
+    "httpx>=0.27",
+    "python-multipart>=0.0.9",
+    "numpy>=1.26",
+    "pillow>=10.3",
+    "cryptography>=42",
+    "playwright>=1.44",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0"]
+
+[project.scripts]
+codra = "helix.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["helix*"]

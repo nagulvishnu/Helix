@@ -121,10 +121,10 @@ class AppProcess:
 
     def wait_healthy(self, timeout: float = 25.0, path: str = "/",
                      cancel: threading.Event | None = None) -> tuple[bool, str]:
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout  # immune to wall-clock jumps
         last = "no response"
         transient = 0
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             if cancel is not None and cancel.is_set():
                 self.stop()
                 return False, "cancelled while waiting for the application to become healthy"
@@ -213,7 +213,19 @@ class RuntimeManager:
 
     def __init__(self) -> None:
         self.apps: dict[str, AppProcess] = {}
+        # Guards only the lock map. Start/stop/health waits hold a *per-project*
+        # lock, so one slow app (health waits up to ~25 s) no longer serialises
+        # every other project's runtime (BUG-026). Port collisions between
+        # concurrent starts are handled by the bounded retry below.
         self._lock = threading.RLock()
+        self._project_locks: dict[str, threading.RLock] = {}
+
+    def _project_lock(self, project_id: str) -> threading.RLock:
+        with self._lock:
+            lock = self._project_locks.get(project_id)
+            if lock is None:
+                lock = self._project_locks[project_id] = threading.RLock()
+            return lock
 
     def command_for(self, root: Path, repo_run_command: str | None, port: int) -> str:
         py_bin = "python" if (os.name == "nt" or not shutil.which("python3")) else "python3"
@@ -240,7 +252,7 @@ class RuntimeManager:
     def ensure(self, project_id: str, root: Path, repo_run_command: str | None = None,
                run_id: str | None = None, restart: bool = False,
                cancel: threading.Event | None = None) -> tuple[AppProcess, bool, str]:
-        with self._lock:
+        with self._project_lock(project_id):
             if cancel is not None and cancel.is_set():
                 return self.apps.get(project_id) or AppProcess(project_id, root, "", 0), \
                     False, "cancelled before the application was started"
@@ -295,7 +307,7 @@ class RuntimeManager:
         return self.apps.get(project_id)
 
     def stop(self, project_id: str) -> None:
-        with self._lock:
+        with self._project_lock(project_id):
             app = self.apps.pop(project_id, None)
             if app:
                 app.stop()

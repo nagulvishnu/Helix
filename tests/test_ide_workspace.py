@@ -242,16 +242,26 @@ def test_file_mkdir(client):
 # AI chat endpoint
 # ═════════════════════════════════════════════════════════════════════
 
-def test_ai_chat_returns_response(client):
+def test_ai_chat_without_a_model_reports_failure_truthfully(client):
+    """BUG-012: with no external model configured the chat must not claim success.
+
+    This test previously asserted ``ok is True`` for a request that executed no
+    model at all (the response text itself said "AI assistant unavailable").
+    The corrected contract: a 503 ``no_model_available`` with ``ok: false`` and
+    the real offline alternatives. The success path is covered with a stub
+    provider in ``tests/test_repair_ai_chat.py``.
+    """
     project = _seed_project()
     resp = client.post(f"/api/projects/{project.id}/ai/chat",
                        json={"action": "explain", "message": "what does this do?",
                              "file_path": None, "mode": "manual"})
-    assert resp.status_code == 200, resp.text
+    assert resp.status_code == 503, resp.text
     data = resp.json()
-    assert data["ok"] is True
-    assert "response" in data
-    assert "model" in data
+    assert data["ok"] is False
+    assert data["error"] == "no_model_available"
+    assert data["model"] is None
+    assert data["proposed_changes"] == []
+    assert data["deterministic_alternatives"]
 
 
 def test_ai_chat_requires_message(client):
@@ -341,7 +351,26 @@ def test_ai_diff_conflict_protection(client):
 # Terminal execution
 # ═════════════════════════════════════════════════════════════════════
 
-def test_terminal_exec_simple_command(client):
+@pytest.fixture
+def host_terminal(monkeypatch):
+    """The terminal is disabled by default (fail-closed, BUG-003). These tests
+    exercise the explicit single-operator opt-in (``HELIX_TERMINAL=host``)."""
+    from helix.config import settings
+    monkeypatch.setattr(settings, "terminal_mode", "host")
+    yield
+
+
+def test_terminal_is_disabled_by_default(client):
+    project = _seed_project()
+    resp = client.post(f"/api/projects/{project.id}/terminal/exec",
+                       json={"command": "python -c print(42)"})
+    assert resp.status_code == 503, resp.text
+    assert resp.json()["error"] == "terminal_disabled"
+    status = client.get("/api/terminal/status").json()
+    assert status["enabled"] is False and status["sandboxed"] is False
+
+
+def test_terminal_exec_simple_command(client, host_terminal):
     project = _seed_project()
     from pathlib import Path
     resp = client.post(f"/api/projects/{project.id}/terminal/exec",
@@ -353,14 +382,14 @@ def test_terminal_exec_simple_command(client):
     assert "42" in data["output"]
 
 
-def test_terminal_exec_forbidden_binary(client):
+def test_terminal_exec_forbidden_binary(client, host_terminal):
     project = _seed_project()
     resp = client.post(f"/api/projects/{project.id}/terminal/exec",
                        json={"command": "rm -rf /", "cwd": str(project.root)})
     assert resp.status_code == 400
 
 
-def test_terminal_exec_empty_command(client):
+def test_terminal_exec_empty_command(client, host_terminal):
     project = _seed_project()
     resp = client.post(f"/api/projects/{project.id}/terminal/exec",
                        json={"command": "", "cwd": str(project.root)})

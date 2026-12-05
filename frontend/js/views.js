@@ -29,6 +29,25 @@ const Views = (() => {
     </div>`;
   }
 
+  /* Verification state of a finished run (VERIFIED / PARTIALLY_VERIFIED /
+     FAILED / BLOCKED). A "completed" run without full evidence must never look
+     fully verified, so the state is shown wherever the status is. */
+  const VSTATE = { VERIFIED: ['passed', 'Verified'],
+                   PARTIALLY_VERIFIED: ['major', 'Partially verified'],
+                   FAILED: ['failed', 'Verification failed'],
+                   BLOCKED: ['failed', 'Verification blocked'] };
+  function verificationBadge(run) {
+    if (!run || !run.verification_state) return '';
+    const [cls, label] = VSTATE[run.verification_state] || ['skipped', run.verification_state];
+    return `<span class="pill ${cls} vstate" data-vstate="${esc(run.verification_state)}"
+      title="${esc(run.verification_explanation || '')}">${esc(label)}</span>`;
+  }
+  function verificationNote(run) {
+    if (!run || !run.verification_state) return '';
+    return `<div class="card vstate-note"><h3>${verificationBadge(run)}</h3>
+      <div class="muted small">${esc(run.verification_explanation || '')}</div></div>`;
+  }
+
   /* ─────────────────────── run header + pipeline ─────────────────────── */
   function runHeader(run) {
     const s = run.summary || {};
@@ -40,6 +59,7 @@ const Views = (() => {
       <div class="run-title">
         <div class="req">${esc(run.request)}</div>
         <span class="status-badge status-${esc(run.status)}">${esc(run.status)}</span>
+        ${verificationBadge(run)}
         ${run.status === 'running'
           ? '<button class="btn danger tiny" id="btn-cancel">Stop</button>' : ''}
       </div>
@@ -441,7 +461,7 @@ const Views = (() => {
   /* ───────────────────────── tab: report ───────────────────────── */
   function report(run, state) {
     const v = run.verification;
-    const head = v ? `<div class="card">
+    const head = verificationNote(run) + (v ? `<div class="card">
       <h3>Verification: <span class="pill ${v.verdict === 'verified' ? 'passed'
         : v.verdict === 'failed' ? 'failed' : 'major'}">${esc(v.verdict)}</span>
         <span class="chip">confidence ${pct(v.confidence)}</span></h3>
@@ -458,7 +478,7 @@ const Views = (() => {
         }).join('')}
       </table>
       ${v.recommendation ? `<div class="fix" style="margin-top:8px">↳ ${esc(v.recommendation)}</div>` : ''}
-    </div>` : '';
+    </div>` : '');
     const body = state.reportMd
       ? `<div class="card">${markdown(state.reportMd)}</div>`
       : '<div class="placeholder">The markdown report is generated at the end of a run.</div>';
@@ -633,7 +653,8 @@ const Views = (() => {
         : run.status || 'idle';
     const label = s === 'idle' ? 'No run' : titleCase(s);
     const extra = run && run.iteration ? ` · iter ${run.iteration}/${run.max_iterations}` : '';
-    return `<span class="pill ${STATES[s] || 'skipped'}">${esc(label)}${esc(extra)}</span>`;
+    return `<span class="pill ${STATES[s] || 'skipped'}">${esc(label)}${esc(extra)}</span>`
+      + (run && run.status !== 'running' ? verificationBadge(run) : '');
   }
 
   function projectRows(projects, state) {
@@ -774,6 +795,7 @@ const Views = (() => {
         <p class="muted small">${esc(ref ? `${ref.requirements.length} requirement(s) · ${ref.analyzer}` : 'not generated')}</p></div>
         <div class="card"><h3>Output analysis</h3>
         <p class="muted small">${esc(out ? `runtime ${out.runtime.health} · ${out.screenshots.length} screenshot(s)` : 'not generated')}</p></div>
+        ${verificationNote(run)}
         <div class="card"><h3>Verification: ${esc(v ? v.verdict : 'pending')}</h3>
         ${state.reportMd ? markdown(state.reportMd) : '<p class="muted">No verification report yet.</p>'}</div>`;
     }
@@ -800,5 +822,5 @@ const Views = (() => {
   return { projectRow, runRow, runHeader, pipeline, activity, plan, findings, files,
            observation, tests, models, report, evidence, qualityBars, PHASES,
            reports, agents, corrections, statePill, projectRows, conversationRows,
-           chatHead, chatMessages, activityList, preview, inspect };
+           chatHead, chatMessages, activityList, preview, inspect, verificationBadge };
 })();

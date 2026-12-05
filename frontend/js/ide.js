@@ -30,8 +30,11 @@ const IDE = (() => {
     sseConnected: false,
     wired: {
       toolbar: false, fileExplorer: false, rightPanel: false, aiComposer: false,
-      terminal: false, preview: false, resize: false,
+      terminal: false, preview: false, resize: false, projects: false, runs: false,
     },
+    runId: null,       // autonomous run shown in the Agents panel
+    run: null,
+    runs: [],
     warnings: [],
   };
 
@@ -42,6 +45,7 @@ const IDE = (() => {
   let projectSequence = 0;
   let fileSequence = 0;
   let suppressEditorDirty = false;
+  let chatBusy = false;
 
   /* ── DOM refs ── */
   const $ = (id) => document.getElementById(id);
@@ -109,6 +113,8 @@ const IDE = (() => {
     state.wired.terminal = !!wireTerminal();
     state.wired.preview = !!wirePreviewOverlay();
     state.wired.resize = !!wireResizeHandles();
+    state.wired.projects = !!wireProjectControls();
+    state.wired.runs = !!wireRunControls();
 
     const projects = await component('Projects', loadProjects);
     state.projectsLoaded = projects !== null;
@@ -229,6 +235,7 @@ const IDE = (() => {
       if (bind('right-mode-manual', 'click', () => setRightMode('manual'))) count++;
       if (bind('right-mode-autonomous', 'click', () => setRightMode('autonomous'))) count++;
       if (bind('diff-accept-all', 'click', () => acceptDiff(true))) count++;
+      if (bind('btn-review-changes', 'click', reviewCurrentChanges)) count++;
       if (bind('diff-reject-all', 'click', () => rejectDiff(true))) count++;
       const list = el('diff-list');
       if (list) {
@@ -251,6 +258,12 @@ const IDE = (() => {
       if (bind('ai-composer', 'submit', (e) => {
         e.preventDefault();
         sendAIMessage();
+      })) count++;
+      if (bind('ai-prompt', 'keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+          e.preventDefault();
+          sendAIMessage();
+        }
       })) count++;
     } catch (err) { console.error('IDE AI composer wiring failed:', err); }
     return count > 0;
@@ -360,10 +373,14 @@ const IDE = (() => {
     const data = await API.projects();
     const list = Array.isArray(data) ? data : (data.projects || []);
     state.projects = list;
+    if (state.projectId && !list.some((p) => p.id === state.projectId)) state.projectId = null;
     const select = el('project-select');
     if (!select) return false;
     select.innerHTML = '';
+    const query = (state.projectFilter || '').toLowerCase();
     for (const p of list) {
+      // The current project always stays selectable, even when filtered out.
+      if (query && !String(p.name).toLowerCase().includes(query) && p.id !== state.projectId) continue;
       const o = document.createElement('option');
       o.value = p.id;
       o.textContent = p.name;
@@ -409,6 +426,8 @@ const IDE = (() => {
     await loadFileTree(sequence);
     if (sequence !== projectSequence) return;
     await loadRunState(id);
+    await loadRunHistory();
+    await loadPendingDiffs();
     connectSSE();
     toast(`Project "${proj.name}" loaded`, 'good');
   }
@@ -425,6 +444,255 @@ const IDE = (() => {
         updateRightMode(state.mode);
       }
     } catch (_) {}
+  }
+
+  /* Quote-safe escaping for text that may land in attributes. */
+  const escq = (t) => String(t ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+  /* ── projects: create / rename / delete / filter ── */
+  function wireProjectControls() {
+    let count = 0;
+    if (bind('btn-project-new', 'click', createProject)) count++;
+    if (bind('btn-project-rename', 'click', renameProject)) count++;
+    if (bind('btn-project-delete', 'click', deleteProject)) count++;
+    if (bind('project-filter', 'input', (e) => {
+      state.projectFilter = e.target.value.trim();
+      loadProjectOptions();
+    })) count++;
+    return count > 0;
+  }
+
+  function loadProjectOptions() {
+    const select = el('project-select');
+    if (!select) return;
+    const query = (state.projectFilter || '').toLowerCase();
+    select.innerHTML = '';
+    for (const p of state.projects) {
+      if (query && !String(p.name).toLowerCase().includes(query) && p.id !== state.projectId) continue;
+      const o = document.createElement('option');
+      o.value = p.id;
+      o.textContent = p.name;
+      select.appendChild(o);
+    }
+    if (state.projectId) select.value = state.projectId;
+  }
+
+  async function createProject() {
+    const name = (prompt('New project name:') || '').trim();
+    if (!name) return;
+    try {
+      const project = await API.createProject({ name });
+      state.projectFilter = '';
+      const filter = el('project-filter');
+      if (filter) filter.value = '';
+      await loadProjects();
+      await loadProject(project.id);
+      toast(`Project "${project.name}" created`, 'good');
+    } catch (err) { toast(`Create project: ${err.message}`, 'bad'); }
+  }
+
+  async function renameProject() {
+    if (!state.projectId) { toast('No project selected.', 'bad'); return; }
+    const current = state.projects.find((p) => p.id === state.projectId);
+    const name = (prompt('Rename project to:', current ? current.name : '') || '').trim();
+    if (!name || (current && name === current.name)) return;
+    try {
+      await API.renameProject(state.projectId, name);
+      state.projectName = name;
+      await loadProjects();
+      toast('Project renamed', 'good');
+    } catch (err) { toast(`Rename project: ${err.message}`, 'bad'); }
+  }
+
+  async function deleteProject() {
+    if (!state.projectId) { toast('No project selected.', 'bad'); return; }
+    const current = state.projects.find((p) => p.id === state.projectId);
+    const name = current ? current.name : state.projectId;
+    // Destructive: require the name to be typed, not just a click.
+    // purge_files is NOT sent: the server keeps the files on disk and removes
+    // the project's records (runs, conversations, diffs) only.
+    const typed = prompt(`Remove project "${name}" from CODRA? Its runs, conversations and pending `
+                         + 'changes are deleted; the files on disk are kept.\n'
+                         + 'Type the project name to confirm:');
+    if (typed === null) return;
+    if (typed.trim() !== name) { toast('Name did not match — nothing was deleted.', 'bad'); return; }
+    try {
+      await API.deleteProject(state.projectId);
+      state.openTabs = [];
+      state.activeTab = null;
+      state.projectId = null;
+      state.runId = null;
+      state.run = null;
+      await loadProjects();
+      if (state.projectId) { const id = state.projectId; state.projectId = null; await loadProject(id); }
+      else { renderTabs(); await loadFileTree(); renderRunStatus(); renderRunHistory(); }
+      toast(`Project "${name}" removed (files kept on disk)`, 'good');
+    } catch (err) { toast(`Delete project: ${err.message}`, 'bad'); }
+  }
+
+  /* ── autonomous runs: start / monitor / cancel / history ── */
+  const ACTIVE_RUN = ['queued', 'running', 'paused'];
+
+  function wireRunControls() {
+    let count = 0;
+    const form = el('run-composer');
+    if (form) {
+      form.addEventListener('submit', (e) => { e.preventDefault(); startRun(); });
+      count++;
+    }
+    const box = el('run-request');
+    if (box) {
+      box.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); startRun(); }
+      });
+    }
+    const status = el('run-status');
+    if (status) {
+      status.addEventListener('click', (e) => {
+        if (e.target.closest('#run-cancel')) cancelRun();
+      });
+    }
+    const history = el('run-history');
+    if (history) {
+      history.addEventListener('click', (e) => {
+        const row = e.target.closest('[data-run]');
+        if (row) selectRun(row.dataset.run);
+      });
+      count++;
+    }
+    return count > 0;
+  }
+
+  let runStarting = false;
+  async function startRun() {
+    if (runStarting) return;
+    if (!state.projectId) { toast('Create or select a project first.', 'bad'); return; }
+    const box = el('run-request');
+    const request = (box && box.value || '').trim();
+    if (!request) { toast('Describe what the agents should build.', 'bad'); return; }
+    if (state.run && ACTIVE_RUN.includes(state.run.status)) {
+      toast('A run is already active for this project — cancel it or wait for it to finish.', 'bad');
+      return;
+    }
+    const iterInput = el('run-iterations');
+    const maxIterations = Math.min(8, Math.max(1, parseInt(iterInput && iterInput.value, 10) || 3));
+    runStarting = true;
+    const btn = el('run-start');
+    if (btn) btn.disabled = true;
+    try {
+      const run = await API.createRun(state.projectId, { request, mode: 'autonomous', maxIterations });
+      if (box) box.value = '';
+      state.runId = run.id;
+      state.run = run;
+      setRightMode('autonomous');
+      renderRunStatus();
+      await loadRunHistory();
+      toast('Run started', 'good');
+    } catch (err) {
+      toast(`Start run: ${err.message}`, 'bad');
+    } finally {
+      runStarting = false;
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function cancelRun() {
+    if (!state.runId) return;
+    if (!confirm('Cancel this run? Work already written stays in the workspace.')) return;
+    try {
+      await API.cancelRun(state.runId);
+      toast('Cancellation requested', 'good');
+      await refreshRun(state.runId);
+    } catch (err) { toast(`Cancel run: ${err.message}`, 'bad'); }
+  }
+
+  async function selectRun(runId) {
+    state.runId = runId;
+    await refreshRun(runId);
+    renderRunHistory();
+  }
+
+  async function refreshRun(runId) {
+    if (!runId) return;
+    try {
+      const run = await API.run(runId);
+      if (runId !== state.runId) return;
+      state.run = run;
+      renderRunStatus();
+      const i = state.runs.findIndex((r) => r.id === run.id);
+      if (i >= 0) { state.runs[i] = { ...state.runs[i], ...run }; renderRunHistory(); }
+    } catch (err) { toast(`Run: ${err.message}`, 'bad'); }
+  }
+
+  async function loadRunHistory() {
+    if (!state.projectId) { state.runs = []; renderRunHistory(); return; }
+    try {
+      const data = await API.runs(state.projectId);
+      const list = Array.isArray(data) ? data : (data.runs || []);
+      state.runs = list.slice()
+        .sort((a, b) => (b.created_at || b.updated_at || 0) - (a.created_at || a.updated_at || 0))
+        .slice(0, 30);
+      const active = state.runs.find((r) => ACTIVE_RUN.includes(r.status));
+      if (!state.runId || !state.runs.some((r) => r.id === state.runId)) {
+        state.runId = active ? active.id : (state.runs[0] ? state.runs[0].id : null);
+        state.run = null;
+      }
+      renderRunHistory();
+      if (state.runId) await refreshRun(state.runId); else renderRunStatus();
+    } catch (err) { warn(`Run history: ${err.message}`); }
+  }
+
+  function vbadge(run) {
+    return (typeof Views !== 'undefined' && Views.verificationBadge) ? Views.verificationBadge(run) : '';
+  }
+
+  function renderRunStatus() {
+    const box = el('run-status');
+    if (!box) return;
+    const run = state.run;
+    if (!run) { box.innerHTML = '<div class="muted small">No run selected.</div>'; return; }
+    const active = ACTIVE_RUN.includes(run.status);
+    box.innerHTML =
+      `<div class="run-line"><span class="pill ${run.status === 'failed' ? 'failed'
+        : run.status === 'completed' ? 'passed' : 'skipped'}">${escq(run.status || '')}</span>`
+      + `${vbadge(run)}<span class="muted">phase ${escq(run.phase || '—')} · iteration `
+      + `${Number(run.iteration) || 0}/${Number(run.max_iterations) || 0}</span>`
+      + (active ? '<button type="button" class="btn danger ghost tiny" id="run-cancel">Cancel</button>' : '')
+      + '</div>'
+      + `<div class="small">${escq(String(run.request || '').slice(0, 300))}</div>`
+      + (run.verification_explanation
+        ? `<div class="small muted">${escq(run.verification_explanation)}</div>` : '')
+      + (run.cancel_reason ? `<div class="small muted">Cancelled: ${escq(run.cancel_reason)}</div>` : '');
+  }
+
+  function renderRunHistory() {
+    const box = el('run-history');
+    if (!box) return;
+    if (!state.runs.length) {
+      box.innerHTML = '<div class="muted small" style="padding:4px 6px">No runs in this project yet.</div>';
+      return;
+    }
+    box.innerHTML = state.runs.map((r) =>
+      `<button type="button" role="listitem" class="run-row ${r.id === state.runId ? 'active' : ''}"
+         data-run="${escq(r.id)}" title="${escq(r.request || '')}">
+         <span class="req">${escq(String(r.request || r.id).slice(0, 80))}</span>
+         <span class="pill ${r.status === 'failed' ? 'failed' : r.status === 'completed' ? 'passed'
+           : 'skipped'}">${escq(r.status || '')}</span>${vbadge(r)}</button>`).join('');
+  }
+
+  /* Run events from SSE update the panel by refetching the run — state-based,
+     debounced, no polling loop. */
+  let runRefreshTimer = null;
+  function onRunEvent(ev) {
+    if (!ev.run_id) return;
+    const known = ev.run_id === state.runId || state.runs.some((r) => r.id === ev.run_id);
+    if (!known && ev.type !== 'run.finished') return;
+    clearTimeout(runRefreshTimer);
+    runRefreshTimer = setTimeout(async () => {
+      if (ev.run_id === state.runId) await refreshRun(state.runId);
+      if (ev.type === 'run.finished') await loadRunHistory();
+    }, 250);
   }
 
   async function loadModels() {
@@ -487,10 +755,25 @@ const IDE = (() => {
       const el = document.createElement('div');
       el.className = `tree-node ${node.isFolder ? 'folder' : 'file'} ${isDirty(node.path) ? 'unsaved' : ''} ${state.activeTab === node.path ? 'active' : ''}`;
       el.setAttribute('role', 'treeitem');
+      el.dataset.path = node.path;
       el.innerHTML =
         `<span class="tree-icon">${node.isFolder ? '📁' : iconForExt(node.data ? node.data.ext : '')}</span>`
         + `<span class="tree-name">${escapeHtml(node.name)}</span>`
-        + (node.data ? `<span class="tree-badge">${formatBytes(node.data.bytes)}</span>` : '');
+        + (node.data ? `<span class="tree-badge">${formatBytes(node.data.bytes)}</span>` : '')
+        + `<span class="tree-actions">`
+        + `<button type="button" class="tree-act" data-op="rename" title="Rename or move" aria-label="Rename ${escapeHtml(node.path)}">✎</button>`
+        + (node.isFolder ? '' : `<button type="button" class="tree-act" data-op="copy" title="Duplicate" aria-label="Copy ${escapeHtml(node.path)}">⧉</button>`)
+        + `<button type="button" class="tree-act danger" data-op="delete" title="Delete" aria-label="Delete ${escapeHtml(node.path)}">🗑</button>`
+        + `</span>`;
+      el.querySelector('.tree-actions').addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-op]');
+        if (!btn) return;
+        e.stopPropagation();
+        const op = btn.dataset.op;
+        if (op === 'rename') renameFile(node.path);
+        else if (op === 'copy') copyFile(node.path);
+        else if (op === 'delete') deleteFile(node.path, node.isFolder);
+      });
       if (!node.isFolder) {
         el.addEventListener('click', () => openFile(node.path));
         el.addEventListener('dblclick', () => openFile(node.path));
@@ -536,41 +819,64 @@ const IDE = (() => {
     } catch (err) { toast(err.message, 'bad'); }
   }
 
-  async function deleteFile(path) {
-    if (!confirm(`Delete "${path}"?`)) return;
+  const underPath = (p, base) => p === base || p.startsWith(base + '/');
+
+  async function deleteFile(path, isFolder = false) {
+    const dirtyInside = state.openTabs.filter((t) => t.dirty && underPath(t.path, path));
+    const msg = isFolder
+      ? `Delete the folder "${path}" and everything inside it? This cannot be undone from the editor.`
+      : `Delete "${path}"?`;
+    if (!confirm(dirtyInside.length
+      ? `${msg}\n\n${dirtyInside.length} open file(s) inside have unsaved changes that will be lost.`
+      : msg)) return;
     try {
-      await API.deleteFile(state.projectId, { path, by: 'user' });
+      await API.deleteFile(state.projectId, { path, by: 'user', recursive: !!isFolder });
+      for (const t of state.openTabs.filter((t) => underPath(t.path, path))) closeTab(t.path, true);
       await loadFileTree();
-      closeTab(path);
-      toast('File deleted', 'good');
+      toast(isFolder ? 'Folder deleted' : 'File deleted', 'good');
     } catch (err) { toast(err.message, 'bad'); }
   }
 
   async function renameFile(oldPath) {
-    const newPath = prompt(`Rename "${oldPath}" to:`, oldPath);
+    const input = prompt(`Rename or move "${oldPath}" to:`, oldPath);
+    const newPath = input ? input.trim() : '';
+    // Same path is a no-op (the server agrees: BUG-009). Case-only renames are
+    // sent as-is; the server performs them safely on case-insensitive disks.
     if (!newPath || newPath === oldPath) return;
+    if (state.openTabs.some((t) => t.dirty && underPath(t.path, oldPath))
+        && !confirm('Open files under this path have unsaved changes. Save them first, or '
+          + 'continue and keep editing them under the new name?')) return;
     try {
       await API.renameFile(state.projectId, { from: oldPath, to: newPath, by: 'user' });
-      await loadFileTree();
-      if (state.activeTab === oldPath) {
-        const tab = state.openTabs.find((t) => t.path === oldPath);
-        if (tab) tab.path = newPath;
-        state.activeTab = newPath;
-        renderTabs();
-        openFile(newPath);
+      for (const tab of state.openTabs) {
+        if (underPath(tab.path, oldPath)) {
+          const moved = newPath + tab.path.slice(oldPath.length);
+          if (state.activeTab === tab.path) state.activeTab = moved;
+          tab.path = moved;
+          tab.language = languageForPath(moved);
+        }
       }
-      toast('File renamed', 'good');
-    } catch (err) { toast(err.message, 'bad'); }
+      renderTabs();
+      await loadFileTree();
+      toast(`Renamed to ${newPath}`, 'good');
+    } catch (err) {
+      toast(err.status === 409 ? `"${newPath}" already exists — choose another name` : err.message, 'bad');
+    }
   }
 
   async function copyFile(oldPath) {
-    const newPath = prompt(`Copy "${oldPath}" to:`, oldPath);
+    const dot = oldPath.lastIndexOf('.');
+    const suggestion = dot > oldPath.lastIndexOf('/') ? `${oldPath.slice(0, dot)}-copy${oldPath.slice(dot)}` : `${oldPath}-copy`;
+    const input = prompt(`Copy "${oldPath}" to:`, suggestion);
+    const newPath = input ? input.trim() : '';
     if (!newPath || newPath === oldPath) return;
     try {
       await API.copyFile(state.projectId, { from: oldPath, to: newPath, by: 'user' });
       await loadFileTree();
-      toast('File copied', 'good');
-    } catch (err) { toast(err.message, 'bad'); }
+      toast(`Copied to ${newPath}`, 'good');
+    } catch (err) {
+      toast(err.status === 409 ? `"${newPath}" already exists — choose another name` : err.message, 'bad');
+    }
   }
 
   /* ── file tabs ── */
@@ -584,7 +890,7 @@ const IDE = (() => {
       tabEl.innerHTML =
         `<span class="tab-icon">${iconForExt(tab.path)}</span>`
         + `<span class="tab-name">${escapeHtml(tab.path.split('/').pop())}</span>`
-        + `<button class="editor-tab-close" data-close="${escapeHtml(tab.path)}" aria-label="Close ${tab.path}">✕</button>`;
+        + `<button class="editor-tab-close" data-close="${escapeHtml(tab.path)}" aria-label="Close ${escapeHtml(tab.path)}">✕</button>`;
       tabEl.addEventListener('click', (e) => {
         if (e.target.classList.contains('editor-tab-close')) {
           e.stopPropagation();
@@ -606,11 +912,19 @@ const IDE = (() => {
       try {
         const data = await API.file(state.projectId, path);
         if (sequence !== fileSequence) return;
+        // Binary, oversized or undecodable files arrive without content and
+        // with editable:false. They open read-only with the reason shown, so a
+        // partial or placeholder buffer can never be saved over the real file.
+        const editable = data.editable !== false && typeof data.content === 'string';
         tab = {
           path,
-          content: data.content || '',
-          language: languageForPath(path),
+          content: editable ? data.content : `// ${path}\n// ${data.reason || 'This file cannot be edited here.'}\n`,
+          language: editable ? languageForPath(path) : 'plaintext',
           dirty: false,
+          editable,
+          sha256: data.sha256 || null,
+          size: data.size,
+          reason: data.reason || '',
         };
         state.openTabs.push(tab);
       } catch (err) {
@@ -658,6 +972,7 @@ const IDE = (() => {
           wordWrap: 'on',
           fontSize: 13,
           fontFamily: 'ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace',
+          readOnly: tab.editable === false,
         });
         state.editor.onDidChangeModelContent(() => {
           if (state.activeTab && !suppressEditorDirty) markDirty(state.activeTab, true);
@@ -678,6 +993,7 @@ const IDE = (() => {
       try {
         suppressEditorDirty = true;
         state.editor.setValue(tab.content);
+        state.editor.updateOptions({ readOnly: tab.editable === false });
         const model = state.editor.getModel();
         if (model && state.monaco.editor.setModelLanguage) {
           state.monaco.editor.setModelLanguage(model, tab.language);
@@ -696,7 +1012,7 @@ const IDE = (() => {
   function syncActiveTabFromEditor() {
     if (!state.editor || !state.activeTab) return;
     const tab = state.openTabs.find((t) => t.path === state.activeTab);
-    if (tab) tab.content = state.editor.getValue();
+    if (tab && tab.editable !== false) tab.content = state.editor.getValue();
   }
 
   function markDirty(path, dirty) {
@@ -717,49 +1033,57 @@ const IDE = (() => {
     }
   }
 
+  /** Save one tab. Sends the hash the editor loaded; if the file changed on
+   *  disk since (an agent run, another tab), the server refuses with 409 and
+   *  the user decides — a concurrent change is never silently overwritten. */
+  async function saveTab(tab) {
+    if (tab.editable === false) {
+      toast(`${tab.path} is read-only here: ${tab.reason || 'not an editable text file'}`, 'bad');
+      return false;
+    }
+    const body = { path: tab.path, content: tab.content, by: 'user', iteration: 0 };
+    if (tab.sha256) body.expected_sha256 = tab.sha256;
+    try {
+      const res = await API.writeFile(state.projectId, body);
+      tab.sha256 = res && res.sha256 ? res.sha256 : null;
+      markDirty(tab.path, false);
+      return true;
+    } catch (err) {
+      if (err.status !== 409) { toast(`Failed to save ${tab.path}: ${err.message}`, 'bad'); return false; }
+      const overwrite = confirm(`"${tab.path}" changed on disk after you opened it.\n\n`
+        + 'OK: overwrite the file on disk with your version.\n'
+        + 'Cancel: keep your edits in the editor without saving (reopen the file to see the disk version).');
+      if (!overwrite) { toast(`Not saved: ${tab.path} changed on disk`, 'bad'); return false; }
+      try {
+        const res = await API.writeFile(state.projectId,
+          { path: tab.path, content: tab.content, by: 'user', iteration: 0 });
+        tab.sha256 = res && res.sha256 ? res.sha256 : null;
+        markDirty(tab.path, false);
+        return true;
+      } catch (err2) { toast(`Failed to save ${tab.path}: ${err2.message}`, 'bad'); return false; }
+    }
+  }
+
   async function saveCurrentFile() {
     if (!state.activeTab || !state.editor) return;
     const tab = state.openTabs.find((t) => t.path === state.activeTab);
     if (!tab) return;
-    tab.content = state.editor.getValue();
-    try {
-      await API.writeFile(state.projectId, {
-        path: tab.path,
-        content: tab.content,
-        by: 'user',
-        iteration: 0,
-      });
-      markDirty(tab.path, false);
-      toast(`Saved ${tab.path}`, 'good');
-    } catch (err) { toast(err.message, 'bad'); }
+    if (tab.editable !== false) tab.content = state.editor.getValue();
+    if (await saveTab(tab)) toast(`Saved ${tab.path}`, 'good');
   }
 
   async function saveAllFiles() {
     let saved = 0;
-    if (state.editor) {
-      const tab = state.openTabs.find((t) => t.path === state.activeTab);
-      if (tab) { tab.content = state.editor.getValue(); }
-    }
+    syncActiveTabFromEditor();
     for (const tab of state.openTabs) {
-      if (tab.dirty) {
-        try {
-          await API.writeFile(state.projectId, {
-            path: tab.path,
-            content: tab.content,
-            by: 'user',
-            iteration: 0,
-          });
-          markDirty(tab.path, false);
-          saved++;
-        } catch (err) { toast(`Failed to save ${tab.path}: ${err.message}`, 'bad'); }
-      }
+      if (tab.dirty && await saveTab(tab)) saved++;
     }
     if (saved > 0) toast(`Saved ${saved} file(s)`, 'good');
   }
 
-  function closeTab(path) {
+  function closeTab(path, force = false) {
     const closing = state.openTabs.find((t) => t.path === path);
-    if (closing && closing.dirty && !confirm(`"${path}" has unsaved changes. Close anyway?`)) return;
+    if (!force && closing && closing.dirty && !confirm(`"${path}" has unsaved changes. Close anyway?`)) return;
     syncActiveTabFromEditor();
     state.openTabs = state.openTabs.filter((t) => t.path !== path);
     if (state.activeTab === path) {
@@ -835,9 +1159,12 @@ const IDE = (() => {
     } : null;
     const contextFiles = state.openTabs.map((t) => t.path);
 
+    if (chatBusy) return;
     if (input) input.value = '';
     appendAIMessage('user', message);
-
+    chatBusy = true;
+    const sendBtn = el('ai-btn-send');
+    if (sendBtn) { sendBtn.disabled = true; sendBtn.textContent = 'Thinking…'; }
     try {
       const data = await API.aiChat(state.projectId, {
         action: 'assist',
@@ -847,37 +1174,108 @@ const IDE = (() => {
         context_files: contextFiles,
         mode: state.mode,
       });
-      appendAIMessage('assistant', data.response || '(no response)');
+      appendAIMessage('assistant', data.response || '(the model returned an empty answer)',
+        { model: data.model, fellBack: data.fell_back, skipped: data.skipped_context });
       if (data.model) {
         const provEl = el('model-provider');
         const nameEl = el('model-name');
-        if (provEl) provEl.textContent = data.model;
+        if (provEl) provEl.textContent = data.provider || data.model;
         if (nameEl) nameEl.textContent = data.model;
       }
-    } catch (err) { toast(err.message, 'bad'); }
+      // Proposed edits are never applied directly: they arrive as a stored
+      // diff set and go through the review panel (accept / reject per file).
+      if (data.diff_id && Array.isArray(data.proposed_changes) && data.proposed_changes.length) {
+        showDiffSet(data.diff_id, data.proposed_changes);
+      }
+    } catch (err) {
+      // The server distinguishes no model / missing key / auth / rate limit /
+      // unavailable model / network; show its explanation, never a fake answer.
+      const body = err.body || {};
+      const text = body.message || err.detail || err.message;
+      const alts = Array.isArray(body.deterministic_alternatives) ? body.deterministic_alternatives : [];
+      appendAIMessage('error', text + (alts.length ? '\n\n**What works without a model:**\n'
+        + alts.map((a) => `- ${a}`).join('\n') : ''), { code: err.code || body.error });
+      if (input && !input.value) input.value = message;   // let the user retry
+    } finally {
+      chatBusy = false;
+      if (sendBtn) { sendBtn.disabled = false; sendBtn.textContent = 'Send'; }
+    }
   }
 
-  function appendAIMessage(role, text) {
+  function appendAIMessage(role, text, meta = {}) {
     const container = el('ai-messages');
     if (!container) return;
     const div = document.createElement('div');
     div.className = `ai-msg ai-${role}`;
-    div.innerHTML = `<span class="ai-label">${role === 'user' ? 'You' : 'CODRA'}</span>${escapeHtml(text)}`;
+    const label = role === 'user' ? 'You' : role === 'error' ? 'CODRA · not answered' : 'CODRA';
+    // User text is shown verbatim; model/server text is rendered as markdown
+    // by the escaping renderer in ui.js (no raw HTML is ever inserted).
+    const body = role === 'user' ? `<div class="ai-text">${escapeHtml(text)}</div>`
+      : `<div class="ai-text md">${UI.markdown(text)}</div>`;
+    const tags = [];
+    if (meta.model) tags.push(escapeHtml(meta.model));
+    if (meta.fellBack) tags.push('fallback model');
+    if (meta.code) tags.push(escapeHtml(meta.code));
+    if (Array.isArray(meta.skipped) && meta.skipped.length) tags.push(`${meta.skipped.length} context file(s) skipped`);
+    div.innerHTML = `<span class="ai-label">${label}</span>${body}`
+      + (tags.length ? `<div class="ai-meta muted small">${tags.join(' · ')}</div>` : '');
+    // Copy buttons on code blocks.
+    div.querySelectorAll('pre').forEach((pre) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn ghost tiny copy-code';
+      btn.textContent = 'Copy';
+      btn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(pre.innerText.replace(/\nCopy$/, ''));
+          btn.textContent = 'Copied';
+        } catch (_) { btn.textContent = 'Copy failed'; }
+        setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
+      });
+      pre.style.position = 'relative';
+      pre.appendChild(btn);
+    });
     container.appendChild(div);
     container.scrollTop = container.scrollHeight;
   }
 
   /* ── Diff review ── */
+  function showDiffSet(diffId, changes) {
+    state.pendingDiff = { id: diffId, changes };
+    setRightMode('manual');
+    renderDiffPanel(changes);
+    const diffPanel = el('right-diff-panel');
+    if (diffPanel) diffPanel.style.display = 'block';
+    toast(`${changes.length} proposed change(s) ready for review`, 'good');
+  }
+
+  /** Review the editor's unsaved buffer as a diff before writing it. */
+  async function reviewCurrentChanges() {
+    syncActiveTabFromEditor();
+    const tab = state.openTabs.find((t) => t.path === state.activeTab);
+    if (!tab || tab.editable === false) { toast('Open an editable file first', 'bad'); return; }
+    await requestDiffReview([{ path: tab.path, new_content: tab.content, action: 'update' }]);
+  }
+
   async function requestDiffReview(changes) {
     try {
       const data = await API.aiDiff(state.projectId, { changes });
-      state.pendingDiff = { id: data.diff_id, changes: data.changes };
-      setRightMode('manual');
-      renderDiffPanel(data.changes);
-      const diffPanel = el('right-diff-panel');
-      if (diffPanel) diffPanel.style.display = 'block';
-      toast(`${data.changes.length} change(s) ready for review`, 'good');
+      showDiffSet(data.diff_id, data.changes);
     } catch (err) { toast(err.message, 'bad'); }
+  }
+
+  /** Restore pending diff sets after a reload or project switch. */
+  async function loadPendingDiffs() {
+    try {
+      const data = await API.listDiffs(state.projectId);
+      const latest = (data.diffs || []).slice(-1)[0];
+      if (latest && latest.changes.length) showDiffSet(latest.diff_id, latest.changes);
+      else {
+        state.pendingDiff = null;
+        const diffPanel = el('right-diff-panel');
+        if (diffPanel) diffPanel.style.display = 'none';
+      }
+    } catch (_) { /* optional */ }
   }
 
   function renderDiffPanel(changes) {
@@ -888,9 +1286,9 @@ const IDE = (() => {
       const el = document.createElement('div');
       el.className = `diff-item ${ch.conflict ? 'conflict' : ''}`;
       el.innerHTML =
-        `<span class="diff-path">${escapeHtml(ch.path)}</span>`
-        + `<div class="diff-stats">+${ch.added_lines} -${ch.removed_lines} ${ch.conflict ? '⚠ conflict' : ''}</div>`
-        + `<pre class="diff-content">${escapeHtml(ch.diff || '')}</pre>`
+        `<span class="diff-path">${escapeHtml(ch.path)}</span> <span class="chip">${escapeHtml(ch.action || 'update')}</span>`
+        + `<div class="diff-stats">+${ch.added_lines} -${ch.removed_lines} ${ch.conflict ? '⚠ conflict: the file differs from what this change was computed against' : ''}</div>`
+        + `<pre class="diff-content diff">${UI.diffHtml ? UI.diffHtml(ch.diff || '') : escapeHtml(ch.diff || '')}</pre>`
         + `<div class="diff-actions">`
         + `<button class="btn ghost tiny" data-accept="${escapeHtml(ch.path)}">Accept</button>`
         + `<button class="btn danger ghost tiny" data-reject="${escapeHtml(ch.path)}">Reject</button>`
@@ -907,23 +1305,42 @@ const IDE = (() => {
         accept_all: all,
         accept_paths: paths,
       });
-      toast(`Accepted ${data.accepted.length} change(s)`, 'good');
+      toast(`Applied ${data.accepted.length} change(s)`
+        + (data.checkpoint_id ? ' · checkpoint saved for rollback' : ''), 'good');
       await loadFileTree();
-      if (state.activeTab && data.accepted.includes(state.activeTab)) {
-        const tab = state.openTabs.find((t) => t.path === state.activeTab);
-        if (tab) {
-          const data2 = await API.file(state.projectId, state.activeTab);
-          tab.content = data2.content;
+      for (const path of data.accepted) {
+        const tab = state.openTabs.find((t) => t.path === path);
+        if (!tab) continue;
+        try {
+          const fresh = await API.file(state.projectId, path);
+          tab.content = fresh.content || '';
+          tab.sha256 = fresh.sha256 || null;
           tab.dirty = false;
-          if (state.editor) state.editor.setValue(tab.content);
-          renderTabs();
-          renderTree(state.files);
-        }
+          if (state.editor && state.activeTab === path) {
+            suppressEditorDirty = true;
+            try { state.editor.setValue(tab.content); } finally { suppressEditorDirty = false; }
+          }
+        } catch (_) { closeTab(path, true); }   // deleted by the change
       }
-      state.pendingDiff = null;
-      const diffPanel = el('right-diff-panel');
-      if (diffPanel) diffPanel.style.display = 'none';
-    } catch (err) { toast(err.message, 'bad'); }
+      renderTabs();
+      renderTree(state.files);
+      await afterDiffDecision(data.remaining);
+    } catch (err) {
+      if (err.status === 409) {
+        toast('Not applied: a file changed after the proposal was made. Review the refreshed diff.', 'bad');
+        await loadPendingDiffs();
+      } else if (err.status === 404) {
+        toast('This proposal is no longer available (already applied, rejected or expired).', 'bad');
+        await loadPendingDiffs();
+      } else toast(err.message, 'bad');
+    }
+  }
+
+  async function afterDiffDecision(remaining) {
+    if (remaining) { await loadPendingDiffs(); return; }
+    state.pendingDiff = null;
+    const diffPanel = el('right-diff-panel');
+    if (diffPanel) diffPanel.style.display = 'none';
   }
 
   async function rejectDiff(all, paths = []) {
@@ -935,21 +1352,46 @@ const IDE = (() => {
         reject_paths: paths,
       });
       toast(`Rejected ${data.rejected.length} change(s)`, 'good');
-      state.pendingDiff = null;
-      const diffPanel = el('right-diff-panel');
-      if (diffPanel) diffPanel.style.display = 'none';
-    } catch (err) { toast(err.message, 'bad'); }
+      await afterDiffDecision(data.remaining);
+    } catch (err) {
+      if (err.status === 404) await loadPendingDiffs();
+      toast(err.message, 'bad');
+    }
   }
 
   /* ── Terminal ── */
+  async function refreshTerminalStatus() {
+    try {
+      const st = await API.terminalStatus();
+      state.terminalEnabled = !!st.enabled;
+      const inp = el('terminal-input');
+      if (inp) {
+        inp.disabled = !st.enabled;
+        inp.placeholder = st.enabled ? 'Run an allowlisted command (not sandboxed)…' : 'Terminal disabled';
+      }
+      if (!st.enabled && !state.terminalNoticeShown) {
+        appendTerminalOutput(`Terminal disabled: ${st.message}`, 'err');
+        state.terminalNoticeShown = true;
+      } else if (st.enabled && !state.terminalNoticeShown) {
+        appendTerminalOutput(`Warning: ${st.message}`, 'err');
+        state.terminalNoticeShown = true;
+      }
+    } catch (_) { /* status is advisory; exec is enforced server-side */ }
+  }
+
   async function execTerminal(command) {
     try {
       const data = await API.terminalExec(state.projectId, { command });
-      appendTerminalOutput(`$ ${command}\n${data.output}`, data.error ? 'err' : 'out');
+      appendTerminalOutput(`$ ${command}\n${data.output || ''}`, 'out');
+      if (data.error) appendTerminalOutput(data.error, 'err');
       if (data.code !== 0) appendTerminalOutput(`exit code: ${data.code}`, 'err');
       const inp = el('terminal-input');
       if (inp) inp.value = '';
-    } catch (err) { toast(err.message, 'bad'); }
+    } catch (err) {
+      if (err.code === 'terminal_disabled') {
+        appendTerminalOutput(`Terminal disabled: ${(err.body && err.body.message) || err.detail}`, 'err');
+      } else appendTerminalOutput(`$ ${command}\n${err.detail || err.message}`, 'err');
+    }
   }
 
   function appendTerminalOutput(text, type = 'out') {
@@ -966,6 +1408,7 @@ const IDE = (() => {
     state.terminalVisible = !state.terminalVisible;
     const panel = el('terminal-panel');
     if (panel) panel.style.display = state.terminalVisible ? 'flex' : 'none';
+    if (state.terminalVisible) refreshTerminalStatus();
   }
 
   /* ── Preview ── */
@@ -1155,6 +1598,12 @@ const IDE = (() => {
         break;
       case 'ai.response':
         break;
+      case 'run.phase':
+      case 'run.finished':
+      case 'verification.ready':
+      case 'checkpoint.raised':
+        onRunEvent(ev);
+        break;
       case 'terminal.output':
         handleTerminalOutput(p);
         break;
@@ -1166,27 +1615,33 @@ const IDE = (() => {
     }
   }
 
+  /* External changes (agent runs, accepted diffs, other tabs). Every event is
+     honoured — the tree refresh is debounced rather than events dropped — and a
+     tab with unsaved edits is never overwritten: its saved hash stays stale so
+     the next save gets a 409 and the user decides. */
   function handleFileChanged(ev) {
-    const now = Date.now();
-    if (now - state.lastFileChange < 500) return;
-    state.lastFileChange = now;
-
-    const { path, action, by } = ev;
-    if (by === 'user') return;
-
-    loadFileTree();
-
-    if (state.activeTab === path && state.editor) {
+    const paths = Array.isArray(ev.paths) ? ev.paths : (ev.path ? [ev.path] : []);
+    if (state.treeRefresh) clearTimeout(state.treeRefresh);
+    state.treeRefresh = setTimeout(() => { state.treeRefresh = null; loadFileTree(); }, 300);
+    for (const path of paths) {
       const tab = state.openTabs.find((t) => t.path === path);
-      if (tab && !tab.dirty) {
-        API.file(state.projectId, path).then((data) => {
-          tab.content = data.content;
-          state.editor.setValue(data.content);
-          toast(`File "${path}" updated by ${by || 'agent'}`, 'good');
-        }).catch(_ => {});
-      } else if (tab && tab.dirty) {
-        toast(`File "${path}" changed externally — you have unsaved local edits`, 'warn');
+      if (!tab || tab.editable === false) continue;
+      if (tab.dirty) {
+        toast(`"${path}" changed on disk — you have unsaved edits (saving will ask before overwriting)`, 'warn');
+        continue;
       }
+      API.file(state.projectId, path).then((data) => {
+        if (tab.dirty || data.sha256 === tab.sha256) return;
+        tab.content = data.content || '';
+        tab.sha256 = data.sha256 || null;
+        if (state.editor && state.activeTab === path) {
+          suppressEditorDirty = true;
+          try { state.editor.setValue(tab.content); } finally { suppressEditorDirty = false; }
+        }
+        if (ev.by !== 'user') toast(`"${path}" updated by ${ev.by || 'an agent'}`, 'good');
+      }).catch(() => {
+        if (ev.action === 'delete' || ev.action === 'rename') closeTab(path, true);
+      });
     }
   }
 
@@ -1226,10 +1681,10 @@ const IDE = (() => {
   }
 
   /* ── utilities ── */
+  /* Escapes quotes too: several callers place file paths (which may contain
+     quotes) inside HTML attributes. */
   function escapeHtml(text) {
-    const d = document.createElement('div');
-    d.textContent = text;
-    return d.innerHTML;
+    return escq(text);
   }
 
   function initResize(handleId, panelId, dim) {
@@ -1256,7 +1711,8 @@ const IDE = (() => {
     return true;
   }
 
-  const IDE = { init, ready: () => initPromise, getStatus, verify };
+  const IDE = { init, ready: () => initPromise, getStatus, verify,
+                _test: { state, renderRunStatus, renderRunHistory, loadProjectOptions } };
   window.IDE = IDE;
   return IDE;
 })();

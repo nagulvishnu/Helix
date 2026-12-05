@@ -114,8 +114,13 @@ class TaskGraph:
         for name in CAPABILITY_ORDER[:index]:
             if name not in self.CRITICAL:
                 continue
-            records = [r for r in self.records if r.capability == name]
-            if any(r.status == "failed" for r in records):
+            # Judge by the most recent *terminal* outcome of the capability: a
+            # failure that a later attempt or iteration repaired no longer
+            # blocks everything downstream (BUG-023). Records are appended
+            # chronologically, so the last terminal record is the current truth.
+            terminal = [r for r in self.records
+                        if r.capability == name and r.status in ("succeeded", "failed")]
+            if terminal and terminal[-1].status == "failed":
                 if name in bypass:
                     continue
                 return False, f"failed prerequisite: {name}"

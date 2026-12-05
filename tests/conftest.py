@@ -16,6 +16,11 @@ _TMP = Path(tempfile.mkdtemp(prefix="helix-tests-"))
 os.environ["HELIX_DATA_DIR"] = str(_TMP / "data")
 os.environ["HELIX_WORKSPACES_DIR"] = str(_TMP / "workspaces")
 os.environ["HELIX_BROWSER"] = "0"
+# Starlette's TestClient always sends ``Host: testserver``. The anti-DNS-rebinding
+# guard refuses unknown Host names, so the in-process test host is allowed the
+# same way an operator allows a reverse-proxy name. Tests that exercise the guard
+# itself send foreign Host values explicitly.
+os.environ["HELIX_ALLOWED_HOSTS"] = "testserver"
 
 # Keep ambient provider keys out of the deterministic tests: routing decisions
 # would otherwise depend on whoever happens to have an API key exported.

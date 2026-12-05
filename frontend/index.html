@@ -26,7 +26,14 @@
   <div class="topbar-center" id="topbar-center" style="flex:1; min-width:0; display:flex; align-items:center; gap:12px;">
     <div class="topbar-field" style="flex:1; min-width:0;">
       <label class="topbar-label">Project</label>
-      <select id="project-select" class="topbar-select" aria-label="Current project"></select>
+      <div class="project-controls">
+        <select id="project-select" class="topbar-select" aria-label="Current project"></select>
+        <input type="search" id="project-filter" class="topbar-filter" placeholder="Filter…"
+               aria-label="Filter projects by name">
+        <button class="icon-btn" id="btn-project-new" title="New project" aria-label="New project">＋</button>
+        <button class="icon-btn" id="btn-project-rename" title="Rename project" aria-label="Rename project">✎</button>
+        <button class="icon-btn" id="btn-project-delete" title="Delete project" aria-label="Delete project">🗑</button>
+      </div>
     </div>
     <div class="topbar-field">
       <label class="topbar-label">Mode</label>
@@ -44,6 +51,7 @@
   <div class="topbar-right" id="topbar-right" style="display:flex; align-items:center; gap:8px;">
     <span id="unsaved-indicator" class="chip bad" style="display:none;">unsaved changes</span>
     <button class="btn ghost" id="btn-save" title="Save file">💾 Save</button>
+    <button class="btn ghost" id="btn-review-changes" title="Review unsaved changes as a diff before applying">± Review</button>
     <button class="btn ghost" id="btn-save-all" title="Save all files">💾 Save All</button>
     <button class="btn primary" id="btn-run-app" title="Run application">▶ Run</button>
     <button class="btn danger ghost" id="btn-stop-app" title="Stop application">⏹ Stop</button>
@@ -144,9 +152,24 @@
         <span class="agent-title">Autonomous Agents</span>
         <span id="agent-count" class="chip">0</span>
       </div>
+      <!-- Autonomous run: start, monitor, cancel, history -->
+      <form class="run-composer" id="run-composer">
+        <textarea id="run-request" rows="3" aria-label="What should the agents build?"
+          placeholder="Describe what the agents should build or change… (Enter to start, Shift+Enter for a new line)"></textarea>
+        <div class="run-composer-row">
+          <label class="small muted" for="run-iterations">Iterations</label>
+          <input type="number" id="run-iterations" min="1" max="8" value="3">
+          <button type="submit" class="btn primary tiny" id="run-start">Start run</button>
+        </div>
+      </form>
+      <div class="run-status" id="run-status" aria-live="polite">
+        <div class="muted small">No run selected.</div>
+      </div>
       <div class="agent-list" id="agent-list">
         <div class="agent-placeholder">No active agents</div>
       </div>
+      <div class="run-history-head small muted">Run history</div>
+      <div class="run-history" id="run-history" role="list"></div>
     </div>
 
     <!-- Diff Review Panel -->
@@ -193,7 +216,7 @@
     <button class="seg-btn" data-viewport="mobile">Mobile 390×844</button>
   </div>
   <div class="preview-frame-container" id="preview-frame-container">
-    <iframe id="preview-frame" src="" sandbox="allow-scripts allow-same-origin allow-forms" style="width:100%; height:100%; border:0;"></iframe>
+    <iframe id="preview-frame" src="" sandbox="allow-scripts allow-forms allow-modals" referrerpolicy="no-referrer" style="width:100%; height:100%; border:0;"></iframe>
   </div>
   <div class="preview-foot" id="preview-foot">
     <span id="preview-status" class="muted small">Preview not running</span>

@@ -394,6 +394,11 @@ def test_independent_requirements_remain_distinct():
         category="component", source="explicit"))
     run = RunState(project_id="prj_agg", request="x")
     run.runtime = RuntimeStatus(health="healthy")
+    # A real (successful) browser observation in which no navbar rendered.
+    # BUG-011: before the repair this test passed *without* any observation,
+    # i.e. it asserted "MISSING" for a page nobody looked at. The aggregation
+    # behaviour under test is unchanged; the evidence is now real.
+    run.observations.append(Observation(iteration=0))
     report = compare_reports(ref, build_output_report(run), run)
     assert report.original_requirement_count == 3
     assert report.aggregated_requirement_count == 3
@@ -403,3 +408,16 @@ def test_independent_requirements_remain_distinct():
     assert statuses["req_0"] == "UNVERIFIABLE"
     assert statuses["req_1"] == "UNVERIFIABLE"
     assert statuses["component_nav"] == "MISSING"
+
+
+def test_no_observation_never_claims_a_component_missing():
+    """BUG-011: without a browser observation or a static test, absence is unknown."""
+    ref = _reference_with_criteria("A chart is visible")
+    ref.requirements.append(RequirementRecord(
+        id="component_nav", description="A navbar is visible", subject="navbar",
+        category="component", source="explicit"))
+    run = RunState(project_id="prj_agg", request="x")
+    run.runtime = RuntimeStatus(health="healthy")
+    report = compare_reports(ref, build_output_report(run), run)
+    statuses = {a.requirement_id: a.status for a in report.assessments}
+    assert statuses["component_nav"] == "UNVERIFIABLE"

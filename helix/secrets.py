@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Iterable
@@ -85,20 +84,24 @@ class SecretRegistry:
         self._principal: dict[str, dict[str, dict[str, str]]] = {}
         self._lock = threading.RLock()
         self._path = config.DATA_DIR / self.STORE_NAME
+        self._unreadable: str | None = None
         self._load()
 
     # -- durability ------------------------------------------------------- #
     def _load(self) -> None:
-        """Read the owner-scoped store, discarding anything malformed."""
+        """Read (decrypt) the owner-scoped store, discarding malformed entries.
+
+        An unreadable store (missing key, tampering) is remembered so that no
+        later save can overwrite it (see :mod:`helix.secretbox`).
+        """
+        from . import secretbox
+        self._unreadable = None
         try:
-            raw = self._path.read_text(encoding="utf-8")
-        except (OSError, ValueError):
-            return
-        try:
-            data = json.loads(raw)
-        except Exception:
-            return
-        if not isinstance(data, dict):
+            data, legacy = secretbox.load(self._path, config.DATA_DIR)
+        except secretbox.SecretStoreError as exc:
+            self._unreadable = str(exc)
+            import logging
+            logging.getLogger("helix.secretbox").error("%s", exc)
             return
         clean: dict[str, dict[str, dict[str, str]]] = {}
         for user_id, entries in data.items():
@@ -115,33 +118,27 @@ class SecretRegistry:
             if providers:
                 clean[user_id] = providers
         self._principal = clean
+        if legacy and clean and secretbox.encryption_available():
+            try:  # migrate a plaintext store from an earlier release, keeping every key
+                secretbox.save(self._path, config.DATA_DIR, self._principal,
+                               prefix=".user-secrets-")
+            except (OSError, secretbox.SecretStoreError):
+                pass
 
     def _persist_locked(self) -> None:
-        """Write the store atomically with restrictive permissions.
+        """Write the store atomically, encrypted, with restrictive permissions.
 
-        Called with the lock held. A failure to persist must not lose the
-        credential for the running process, so it is swallowed after trying.
+        Called with the lock held. Refuses (raises) when the existing store
+        could not be read, rather than replacing it.
         """
-        payload = json.dumps(self._principal, indent=2)
+        from . import secretbox
+        if self._unreadable:
+            raise secretbox.SecretStoreError(self._unreadable)
         try:
-            config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=str(config.DATA_DIR), prefix=".user-secrets-")
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(payload)
-                try:
-                    os.chmod(tmp, 0o600)
-                except OSError:
-                    pass  # no-op on Windows; the file still never lands in a served dir
-                os.replace(tmp, self._path)
-            finally:
-                if os.path.exists(tmp):
-                    try:
-                        os.unlink(tmp)
-                    except OSError:
-                        pass
+            secretbox.save(self._path, config.DATA_DIR, self._principal,
+                           prefix=".user-secrets-")
         except OSError:
-            pass
+            pass  # keep the credential for the running process
 
     # -- platform scope --------------------------------------------------- #
     def ref(self, provider: str, user_id: str | None = None) -> SecretRef:
@@ -169,6 +166,15 @@ class SecretRegistry:
         if owned is not None and owned.get("api_key"):
             return owned["api_key"]
         return config.get_credential(provider)
+
+    def base_url_is_user_supplied(self, provider: str, user_id: str | None = None) -> bool:
+        """True when the effective base URL came from this user's BYOK entry.
+
+        User-supplied endpoints are reached only through the SSRF guard
+        (:mod:`helix.llm.netguard`); operator-configured ones are trusted.
+        """
+        owned = self._lookup_principal(user_id, provider)
+        return bool(owned and owned.get("api_key") and owned.get("base_url"))
 
     def base_url(self, provider: str, default: str | None = None,
                  user_id: str | None = None) -> str | None:
@@ -199,6 +205,9 @@ class SecretRegistry:
             if not current.get("api_key") and api_key in (None, ""):
                 raise ValueError("a base_url requires your own api_key")
         with self._lock:
+            if self._unreadable:  # never change (or overwrite) an unreadable store
+                from .secretbox import SecretStoreError
+                raise SecretStoreError(self._unreadable)
             entry = self._principal.setdefault(user_id, {}).setdefault(provider, {})
             if api_key is not None:
                 if api_key == "":

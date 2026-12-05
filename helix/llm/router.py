@@ -289,13 +289,14 @@ class ModelRouter:
                         excluded=decision.excluded, **report)
             raise ProviderError(ErrorKind.EXHAUSTED, report["message"], "router", "-")
 
+        chain = self.bounded_chain(decision.chain, max_models)
         bus.publish("routing.decided", run_id, task=cap_req.label, chosen=decision.chosen,
-                    provider=decision.provider, chain=decision.chain[:max_models],
+                    provider=decision.provider, chain=chain,
                     scores=decision.scores, rationale=decision.rationale,
                     excluded=decision.excluded)
 
         last_error: ProviderError | None = None
-        for idx, model_id in enumerate(decision.chain[:max_models]):
+        for idx, model_id in enumerate(chain):
             model = self.catalog.get(model_id)
             if not model:
                 continue
@@ -306,7 +307,7 @@ class ModelRouter:
             # winning provider; Level 2 moves to a different configured provider.
             fallback_record: dict[str, Any] | None = None
             if idx > 0 and last_error is not None:
-                previous_id = decision.chain[idx - 1]
+                previous_id = chain[idx - 1]
                 previous = self.catalog.get(previous_id)
                 level = ("same_provider" if previous is not None
                          and previous.provider == model.provider else "cross_provider")
@@ -350,7 +351,7 @@ class ModelRouter:
                             fallback_record["result"] = "ok"
                         bus.publish("model.failover.recovered", run_id, task=cap_req.label,
                                     model=model_id, provider=model.provider,
-                                    previous=decision.chain[idx - 1])
+                                    previous=chain[idx - 1])
                     bus.publish("model.call.succeeded", run_id, task=cap_req.label, model=model_id,
                                 provider=model.provider, latency_s=round(response.latency_s, 3),
                                 tokens_in=response.input_tokens, tokens_out=response.output_tokens,
@@ -384,8 +385,8 @@ class ModelRouter:
                     bus.publish("model.call.failed", run_id, task=cap_req.label, model=model_id,
                                 provider=model.provider, error_kind="unknown", message=str(exc)[:240])
                     break
-            if idx + 1 < len(decision.chain[:max_models]):
-                nxt = decision.chain[idx + 1]
+            if idx + 1 < len(chain):
+                nxt = chain[idx + 1]
                 bus.publish("model.failover", run_id, task=cap_req.label, failed=model_id,
                             next=nxt, reason=last_error.kind.value if last_error else "unknown")
         decision.fell_back = True
@@ -402,9 +403,30 @@ class ModelRouter:
             # and branch on the kind.
             last_error.args = (last_error.message,)
             setattr(last_error, "exhaustion", report)
+            # Callers (the IDE chat) classify the failure from the attempts —
+            # the deterministic engine's "unsupported" must not mask a remote
+            # provider's auth or rate-limit error.
+            setattr(last_error, "decision", decision)
             raise last_error
-        raise ProviderError(ErrorKind.EXHAUSTED, report["message"], "router",
-                            decision.chosen or "-")
+        exhausted = ProviderError(ErrorKind.EXHAUSTED, report["message"], "router",
+                                  decision.chosen or "-")
+        setattr(exhausted, "decision", decision)
+        raise exhausted
+
+    def bounded_chain(self, chain: list[str], max_models: int) -> list[str]:
+        """The first ``max_models`` candidates, always ending with the local engine.
+
+        Truncating the ranked chain used to drop the deterministic fallback when
+        five or more remote models were eligible, so one bad key turned
+        "degrade gracefully" into "fail" (BUG-028).
+        """
+        head = list(chain[:max_models])
+        for model_id in chain[max_models:]:
+            model = self.catalog.get(model_id)
+            if model is not None and model.provider == "helix_local":
+                head.append(model_id)
+                break
+        return head
 
     def exhaustion_report(self, user_id: str | None = None,
                           tried: list[str] | None = None,

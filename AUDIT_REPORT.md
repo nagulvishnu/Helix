@@ -315,6 +315,3 @@ Two committed artifacts (`pyright_out.json`, `pr.json` — UTF-16 JSON, pyright 
 - **Executed:** full test suite (`97 passed`, exit 0), pyright artifacts parsed, targeted in-process proofs (CSS/HTML injection, command-allowlist probes, negation/stack NLU cases, repair-dedup collapse, conftest isolation behavior), flow computations for the verifier verdict, control-flow reading of `policy.evaluate`.
 - **Not covered:** runtime penetration testing against a live deployment (no external host available); dependency CVE scanning (`pip-audit` not run); performance/load testing; the `demo_run.py` end-to-end browser path was not executed end-to-end in this audit (browser module is excluded from the test suite by design).
 - Line numbers refer to files as they exist on disk at audit time.
-
-
-opencode -s ses_efa18d33cffex4CAS6KsIeQGug

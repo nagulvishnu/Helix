@@ -230,6 +230,22 @@ class Settings:
     # invocations are refused unless explicitly enabled.
     allow_shell: bool = os.environ.get("HELIX_ALLOW_SHELL", "0") == "1"
     browser_enabled: bool = os.environ.get("HELIX_BROWSER", "1") == "1"
+    # Integrated terminal. CODRA has no verified OS-level sandbox for browser-
+    # issued commands, so the terminal is OFF unless the operator explicitly
+    # opts into an *unsandboxed host shell* (HELIX_TERMINAL=host). Even then it
+    # is honoured only for single-user local mode on a loopback bind; it is
+    # never offered to token/oidc (multi-user) deployments. See BUG-003.
+    terminal_mode: str = (os.environ.get("HELIX_TERMINAL", "disabled") or "disabled").strip().lower()
+    # Extra Host header values accepted besides the loopback names, e.g. a
+    # reverse-proxy hostname. Requests with any other Host are refused, which
+    # defeats DNS rebinding against the local control plane (BUG-002).
+    allowed_hosts: tuple[str, ...] = tuple(
+        h.strip().lower() for h in os.environ.get("HELIX_ALLOWED_HOSTS", "").split(",") if h.strip())
+    # Extra browser origins allowed to make state-changing API requests
+    # (scheme://host[:port]). Same-origin requests are always allowed.
+    allowed_origins: tuple[str, ...] = tuple(
+        o.strip().rstrip("/").lower() for o in os.environ.get("HELIX_ALLOWED_ORIGINS", "").split(",")
+        if o.strip())
     environment: str = os.environ.get("HELIX_ENV", "development")
     # Honour X-Forwarded-For for per-client throttling. Off by default: a client
     # can forge the header unless a trusted proxy overwrites it.
@@ -245,6 +261,46 @@ class Settings:
     @property
     def production(self) -> bool:
         return self.environment.lower() in ("production", "prod")
+
+    def terminal_policy(self) -> tuple[bool, str]:
+        """Whether the integrated terminal may run commands, and why (not).
+
+        Fail-closed: anything other than an explicit ``HELIX_TERMINAL=host`` in
+        single-user local mode on a loopback bind disables execution.
+        """
+        if self.terminal_mode in ("", "disabled", "off", "0", "false", "no"):
+            return False, ("The integrated terminal is disabled. CODRA has no verified "
+                           "OS-level sandbox for browser-issued commands on this host, so it "
+                           "does not run them. The rest of the IDE works normally. A single "
+                           "local operator may opt in to an unsandboxed host shell with "
+                           "HELIX_TERMINAL=host (see README, 'Terminal security').")
+        if self.terminal_mode != "host":
+            return False, (f"HELIX_TERMINAL={self.terminal_mode!r} is not a supported mode; the "
+                           "terminal stays disabled (supported: disabled, host).")
+        if self.auth.mode != "local":
+            return False, ("The host-shell terminal is never available in multi-user "
+                           "(token/oidc) deployments: commands would run with the server's "
+                           "privileges and could read other users' data.")
+        if not is_loopback_bind(self.host):
+            return False, "The host-shell terminal requires a loopback bind (HELIX_HOST=127.0.0.1)."
+        return True, ("Unsandboxed host shell (operator opt-in, HELIX_TERMINAL=host): commands "
+                      "run as your user account with an allowlist, project-root working "
+                      "directory, scrubbed environment and a timeout. This is NOT a sandbox.")
+
+    def host_allowed(self, host_header: str) -> bool:
+        """True when a request's Host header names this server (anti DNS-rebinding)."""
+        raw = (host_header or "").strip().lower()
+        if not raw:
+            return False
+        if raw.startswith("["):
+            name = raw[1:raw.index("]")] if "]" in raw else raw
+        else:
+            name = raw.rsplit(":", 1)[0] if raw.count(":") == 1 else raw
+        loopback = {"127.0.0.1", "localhost", "::1"}
+        if name in loopback or raw in self.allowed_hosts or name in self.allowed_hosts:
+            return True
+        bind = (self.host or "").strip().lower()
+        return bool(bind) and bind not in ("0.0.0.0", "::") and name == bind
 
     def startup_errors(self) -> list[str]:
         """Configuration mistakes that must stop a production boot."""
@@ -294,37 +350,41 @@ _BASE_URL_ENV = {
 _lock = threading.RLock()
 
 
-def _read_secret_file() -> dict[str, Any]:
-    if not SECRETS_PATH.exists():
-        return {}
-    try:
-        return json.loads(SECRETS_PATH.read_text())
-    except Exception:
-        return {}
+_secret_store_warned: set[str] = set()
+
+
+def _read_secret_file(strict: bool = False) -> dict[str, Any]:
+    """Decrypt and return the operator credential store (``{}`` when absent).
+
+    Encrypted at rest (:mod:`helix.secretbox`). A legacy plaintext store is
+    re-written encrypted in place, keeping every key. An unreadable store reads
+    as empty for lookups (``strict=False``) but raises for writers, so it is
+    never overwritten.
+    """
+    from . import secretbox
+    with _lock:
+        try:
+            payload, legacy = secretbox.load(SECRETS_PATH, DATA_DIR)
+        except secretbox.SecretStoreError as exc:
+            if strict:
+                raise
+            if str(exc) not in _secret_store_warned:
+                _secret_store_warned.add(str(exc))
+                import logging
+                logging.getLogger("helix.secretbox").error("%s", exc)
+            return {}
+        if legacy and payload and secretbox.encryption_available():
+            try:
+                secretbox.save(SECRETS_PATH, DATA_DIR, payload, prefix=".secrets-")
+            except (OSError, secretbox.SecretStoreError):
+                pass  # still readable as plaintext; retried on the next read
+        return payload
 
 
 def _write_secret_file(payload: dict[str, Any]) -> None:
-    # Atomic write (temp + os.replace) so a crash never leaves a half-written
-    # credential store, and restrict permissions *before* the file becomes
-    # visible where the platform allows it. chmod is a no-op on Windows —
-    # the file still lives under the (ignored) data dir and never in git.
-    import tempfile
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".secrets-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(payload, indent=2))
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, SECRETS_PATH)
-    finally:
-        try:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-        except OSError:
-            pass
+    # Atomic (temp + os.replace), 0600 where supported, encrypted at rest.
+    from . import secretbox
+    secretbox.save(SECRETS_PATH, DATA_DIR, payload, prefix=".secrets-")
 
 
 _ALLOWED_BASE_URL_SCHEMES = ("https", "http")
@@ -355,16 +415,13 @@ def validate_base_url(base_url: str) -> str | None:
         return "base_url must include a host"
     if host in _BLOCKED_BASE_URL_HOSTS or host.endswith(_BLOCKED_BASE_URL_SUFFIXES):
         return f"base_url host {host!r} is not allowed"
-    # Never resolve to an IP literal in a private range, whatever it is spelled as.
-    try:
-        import ipaddress
-        addr = ipaddress.ip_address(host)
-        if (addr.is_private or addr.is_loopback or addr.is_link_local
-                or addr.is_reserved or addr.is_unspecified):
-            return f"base_url host {host!r} is not a public address"
-    except ValueError:
-        pass
-    return None
+    # Every spelling of a non-public IP literal (decimal, hex, octal, short
+    # forms such as 2130706433, 0x7f.1, 0177.0.0.1, 127.1, [::ffff:127.0.0.1])
+    # and every name that currently resolves to a non-public address is
+    # refused (BUG-015). Requests to a user-supplied URL are additionally
+    # pinned and re-checked at connect time.
+    from .llm.netguard import check_host
+    return check_host(host)
 
 
 def get_credential(provider: str) -> str | None:
@@ -396,7 +453,8 @@ def set_credential(provider: str, api_key: str | None, base_url: str | None = No
         if err:
             raise ValueError(err)
     with _lock:
-        payload = _read_secret_file()
+        # strict: an undecryptable store raises instead of being replaced by {}.
+        payload = _read_secret_file(strict=True)
         entry = payload.get(provider, {}) if isinstance(payload.get(provider), dict) else {}
         if api_key is not None:
             if api_key == "":
