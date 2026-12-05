@@ -63,6 +63,37 @@ python3 scripts/demo_run.py "Build a dark analytics dashboard with a sidebar, st
 python3 scripts/demo_run.py "Build a web page for Northwind that matches this design" tests/fixtures/reference_dashboard.png
 ```
 
+**Reference inputs:** PNG, JPEG, WebP and GIF images are supported. Video references are
+**not implemented** — there is no decoding or frame-extraction path, and uploads with a
+non-image media type are refused with HTTP 415 rather than being silently ignored.
+
+---
+
+## CODRA evidence and orchestration additions
+
+The platform now produces three typed, storable evidence reports per run: a
+**Reference Analysis Report** (stable requirement IDs with evidence), a **Generated Output
+Analysis Report** (rebuilt from fresh Playwright/test evidence every iteration) and a
+**Missing-Piece Analysis Report** (requirement-by-requirement verdicts with correction
+recommendations). A dedicated `Missing-Piece Analysing Agent` is registered under the
+`missing_piece_analysis` capability; it only analyses and recommends — the Orchestrator
+owns all file changes and correction dispatch. Agent execution is recorded centrally on
+the run (`agent_tasks`, `corrections`), model routing records explicit Level 1
+same-provider and Level 2 cross-provider fallback events (`routing_log[].fallbacks`), and
+the dashboard exposes these under **Evidence Reports**, **Agents & Routing** and
+**Corrections**. API routes: `/api/runs/{id}/reports`, `/api/runs/{id}/agents`,
+`/api/runs/{id}/corrections`, `/api/runs/{id}/routing`.
+
+Failure recovery: `debugging`, `verification` and `missing_piece_analysis` are explicit
+recovery capabilities — they may proceed past a failed `execution` task because they
+diagnose and record that failure, while ordinary agents keep their prerequisites.
+A failed runtime still produces a failure-aware Output Analysis Report and a
+Missing-Piece Analysis Report; unobserved properties are listed, never invented.
+Runtime ports are reserved with bounded collision retry and transient health-probe
+errors are retried within the existing startup budget. Mobile viewport dimensions are
+recorded when a mobile probe ran, and equivalent generated criteria are aggregated
+without losing their stable IDs.
+
 ---
 
 ## The loop in practice

@@ -55,7 +55,15 @@ from .nlu import understand
 # --------------------------------------------------------------------------- #
 def h_requirements(payload: dict[str, Any]) -> dict[str, Any]:
     refs = payload.get("reference_components") or []
-    return understand(payload.get("request", ""), refs)
+    result = understand(payload.get("request", ""), refs)
+    context = [str(x) for x in (payload.get("conversation_context") or [])]
+    if context:
+        # Follow-up prompts keep the earlier user turns in the requirement
+        # summary so the deterministic path honours conversation context too.
+        result["conversation_context"] = context
+        result["summary"] = (str(result.get("summary", ""))
+                             + " Follow-up context: " + " ".join(context))[:400]
+    return result
 
 
 def h_spec(payload: dict[str, Any]) -> dict[str, Any]:

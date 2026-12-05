@@ -45,7 +45,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Protocol
 
-from .schemas import Artifact, Project, RunState
+from .schemas import Artifact, Conversation, Project, RunState
 
 #: The process-wide backend. Replaced by :func:`get_persistence` at import of
 #: :mod:`helix.store`; kept as a module attribute so the factory has one home.
@@ -67,6 +67,10 @@ CREATE TABLE IF NOT EXISTS artifacts (
   id TEXT PRIMARY KEY, run_id TEXT, kind TEXT, filename TEXT,
   media_type TEXT, bytes INTEGER, at REAL, owner_id TEXT, meta TEXT
 );
+CREATE TABLE IF NOT EXISTS conversations (
+  id TEXT PRIMARY KEY, project_id TEXT, owner_id TEXT, title TEXT,
+  created_at REAL, updated_at REAL, data TEXT
+);
 """
 
 #: Indexes are applied *after* the column migrations, so an index over a column
@@ -76,6 +80,8 @@ CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id);
 CREATE INDEX IF NOT EXISTS idx_runs_project ON runs(project_id);
 CREATE INDEX IF NOT EXISTS idx_projects_owner ON projects(owner_id);
 CREATE INDEX IF NOT EXISTS idx_artifacts_run ON artifacts(run_id);
+CREATE INDEX IF NOT EXISTS idx_conversations_project ON conversations(project_id);
+CREATE INDEX IF NOT EXISTS idx_conversations_owner ON conversations(owner_id);
 """
 
 SCHEMA = SCHEMA_TABLES + SCHEMA_INDEXES
@@ -100,6 +106,13 @@ class Persistence(Protocol):
     def get_project(self, pid: str) -> Project | None: ...
     def list_projects(self, owner_id: str | None = None) -> list[Project]: ...
     def delete_project(self, pid: str) -> None: ...
+
+    # conversations
+    def save_conversation(self, c: Conversation) -> Conversation: ...
+    def get_conversation(self, cid: str) -> Conversation | None: ...
+    def list_conversations(self, project_id: str, owner_id: str | None = None
+                           ) -> list[Conversation]: ...
+    def delete_conversation(self, cid: str) -> None: ...
 
     # runs
     def save_run(self, r: RunState) -> RunState: ...
@@ -281,6 +294,7 @@ class SqlitePersistence:
                 c.execute("DELETE FROM events WHERE run_id=?", (rid,))
                 c.execute("DELETE FROM artifacts WHERE run_id=?", (rid,))
             c.execute("DELETE FROM runs WHERE project_id=?", (pid,))
+            c.execute("DELETE FROM conversations WHERE project_id=?", (pid,))
             c.execute("DELETE FROM projects WHERE id=?", (pid,))
         # Blobs are removed after the rows are gone: a crash in between leaves an
         # unreferenced file (reclaimed by the retention sweep), never a row that
@@ -292,6 +306,47 @@ class SqlitePersistence:
                     path.unlink()
             except OSError:
                 pass
+
+    # -- conversations ----------------------------------------------------- #
+    def save_conversation(self, c: Conversation) -> Conversation:
+        with self.transaction("conversation") as conn:
+            conn.execute(
+                "INSERT INTO conversations(id,project_id,owner_id,title,created_at,updated_at,data) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                "title=excluded.title, updated_at=excluded.updated_at, data=excluded.data",
+                (c.id, c.project_id, c.owner_id, c.title, c.created_at, c.updated_at,
+                 c.model_dump_json()),
+            )
+        return c
+
+    def get_conversation(self, cid: str) -> Conversation | None:
+        row = self.conn().execute("SELECT data FROM conversations WHERE id=?", (cid,)).fetchone()
+        if not row:
+            return None
+        try:
+            return Conversation.model_validate_json(row["data"])
+        except Exception:
+            return None
+
+    def list_conversations(self, project_id: str, owner_id: str | None = None
+                           ) -> list[Conversation]:
+        q = "SELECT data FROM conversations WHERE project_id=?"
+        args: tuple[Any, ...] = (project_id,)
+        if owner_id:
+            q += " AND owner_id=?"
+            args += (owner_id,)
+        q += " ORDER BY updated_at DESC"
+        out: list[Conversation] = []
+        for row in self.conn().execute(q, args).fetchall():
+            try:
+                out.append(Conversation.model_validate_json(row["data"]))
+            except Exception:
+                continue
+        return out
+
+    def delete_conversation(self, cid: str) -> None:
+        with self.transaction("conversation_delete") as conn:
+            conn.execute("DELETE FROM conversations WHERE id=?", (cid,))
 
     # -- runs ------------------------------------------------------------- #
     def save_run(self, r: RunState) -> RunState:

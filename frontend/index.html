@@ -3,171 +3,247 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Helix — Adaptive Multi-Agent Engineering</title>
+<title>CODRA — AI Development Workspace</title>
+<meta name="generator" content="CODRA on HELIX">
 <link rel="stylesheet" href="/static/styles.css">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>⬡</text></svg>">
+<!-- Monaco Editor (local, same-origin) -->
+<link rel="stylesheet" data-name="vs/editor/editor.main" href="/static/monaco/vs/editor/editor.main.css">
+<script src="/static/monaco/vs/loader.js"></script>
+<script src="/static/js/monaco-config.js"></script>
 </head>
-<body>
+<body class="workspace-body">
 
-<header class="topbar">
+<!-- ════════════════════════════════════════════════════════════════════
+     TOP TOOLBAR
+     ═══════════════════════════════════════════════════════════════════ -->
+<header class="app-top">
   <div class="brand">
     <span class="brand-mark" aria-hidden="true">⬡</span>
-    <div class="brand-text"><strong>HELIX</strong><small>adaptive multi-agent engineering</small></div>
+    <div class="brand-text"><strong>CODRA</strong><small>AI-native development workspace</small></div>
   </div>
 
-  <div class="topbar-center" id="run-ticker">
-    <span class="ticker-idle">No active run</span>
-  </div>
-
-  <div class="topbar-right">
-    <div class="policy-switch" role="group" aria-label="Model routing policy">
-      <button class="policy-btn" data-policy="quality">Quality</button>
-      <button class="policy-btn active" data-policy="balanced">Balanced</button>
-      <button class="policy-btn" data-policy="economy">Economy</button>
+  <div class="topbar-center" id="topbar-center" style="flex:1; min-width:0; display:flex; align-items:center; gap:12px;">
+    <div class="topbar-field" style="flex:1; min-width:0;">
+      <label class="topbar-label">Project</label>
+      <select id="project-select" class="topbar-select" aria-label="Current project"></select>
     </div>
-    <button class="btn ghost" id="btn-settings" title="Providers, models and routing">⚙ Providers</button>
-    <button class="btn primary" id="btn-new-run">＋ New build</button>
+    <div class="topbar-field">
+      <label class="topbar-label">Mode</label>
+      <select id="mode-select" class="topbar-select" aria-label="Development mode">
+        <option value="manual">Manual AI Coding</option>
+        <option value="autonomous">Autonomous Multi-Agent</option>
+      </select>
+    </div>
+    <div class="topbar-field">
+      <label class="topbar-label">Model</label>
+      <select id="model-select" class="topbar-select" aria-label="AI model"></select>
+    </div>
+  </div>
+
+  <div class="topbar-right" id="topbar-right" style="display:flex; align-items:center; gap:8px;">
+    <span id="unsaved-indicator" class="chip bad" style="display:none;">unsaved changes</span>
+    <button class="btn ghost" id="btn-save" title="Save file">💾 Save</button>
+    <button class="btn ghost" id="btn-save-all" title="Save all files">💾 Save All</button>
+    <button class="btn primary" id="btn-run-app" title="Run application">▶ Run</button>
+    <button class="btn danger ghost" id="btn-stop-app" title="Stop application">⏹ Stop</button>
+    <button class="btn ghost" id="btn-preview-toggle" title="Toggle preview">👁 Preview</button>
+    <button class="btn ghost" id="btn-preview-split" title="Split preview">↔ Split</button>
+    <button class="btn ghost" id="btn-terminal" title="Terminal">›_ Terminal</button>
+    <button class="btn ghost" id="btn-settings" title="Providers, models and routing">⚙</button>
   </div>
 </header>
 
-<main class="layout">
-  <!-- ────────────── rail: projects & runs ────────────── -->
-  <aside class="rail" id="rail">
-    <div class="rail-section">
-      <div class="rail-head"><span>Projects</span><button class="icon-btn" id="btn-new-project" title="New project">＋</button></div>
-      <div id="project-list" class="project-list"></div>
+<!-- ════════════════════════════════════════════════════════════════════
+     IDE WORKSPACE (three-panel layout)
+     ═══════════════════════════════════════════════════════════════════ -->
+<div class="ide-workspace" id="ide-workspace">
+
+  <!-- LEFT PANEL: File Explorer -->
+  <aside class="ide-left" id="ide-left" aria-label="File explorer">
+    <div class="ide-panel-header">
+      <span class="ide-panel-title">Explorer</span>
+      <div class="ide-panel-actions">
+        <button class="icon-btn" id="btn-new-file" title="New file">➕</button>
+        <button class="icon-btn" id="btn-new-folder" title="New folder">📁</button>
+        <button class="icon-btn" id="btn-refresh-tree" title="Refresh">⟳</button>
+      </div>
     </div>
-    <div class="rail-section grow">
-      <div class="rail-head"><span>Runs</span><span class="muted tiny" id="run-count"></span></div>
-      <div id="run-list" class="run-list"></div>
+    <div class="ide-search">
+      <input type="search" id="file-search" placeholder="Search files…" aria-label="Search files">
     </div>
-    <div class="rail-foot">
-      <div class="stat-line"><span>Browser</span><span id="cap-browser" class="chip">checking…</span></div>
-      <div class="stat-line"><span>Providers</span><span id="cap-providers" class="chip">—</span></div>
-      <div class="stat-line"><span>Model calls</span><span id="cap-calls" class="chip">0</span></div>
+    <div class="ide-tree" id="file-tree" role="tree" aria-label="Project files">
+      <div class="tree-empty">No project open</div>
     </div>
   </aside>
 
-  <!-- ────────────── centre: pipeline + inspector ────────────── -->
-  <section class="centre">
-    <div class="run-header" id="run-header">
-      <div class="empty-state">
-        <h2>No run selected</h2>
-        <p>Describe the software you want and (optionally) attach a visual reference.
-           Helix will plan it, build it, run it, look at it in a real browser, compare the
-           result with your intent, repair what is wrong, and verify the outcome.</p>
-        <button class="btn primary" id="btn-new-run-2">Start a build</button>
+  <div class="ide-resize-left" id="ide-resize-left" role="separator" aria-label="Resize file explorer"></div>
+
+  <!-- CENTER PANEL: Editor + Tabs -->
+  <section class="ide-center" id="ide-center" aria-label="Code editor">
+    <div class="editor-tabs" id="editor-tabs" role="tablist">
+      <div class="tab-list" id="tab-list"></div>
+      <div class="tab-actions">
+        <button class="icon-btn tab-close-all" id="btn-close-all-tabs" title="Close all">✕</button>
       </div>
     </div>
-
-    <div class="pipeline" id="pipeline" hidden></div>
-
-    <div class="inspector">
-      <nav class="tabs" id="tabs" role="tablist">
-        <button class="tab active" data-tab="activity" role="tab">Activity</button>
-        <button class="tab" data-tab="plan" role="tab">Plan &amp; Spec</button>
-        <button class="tab" data-tab="findings" role="tab">Findings</button>
-        <button class="tab" data-tab="files" role="tab">Files &amp; Diffs</button>
-        <button class="tab" data-tab="observation" role="tab">Observation</button>
-        <button class="tab" data-tab="tests" role="tab">Tests</button>
-        <button class="tab" data-tab="models" role="tab">Model routing</button>
-        <button class="tab" data-tab="report" role="tab">Report</button>
-      </nav>
-      <div class="tab-body" id="tab-body"><div class="placeholder">Select or start a run.</div></div>
+    <div class="editor-container" id="editor-container">
+      <!-- Monaco Editor mounted here -->
+      <div id="monaco-editor" style="width:100%; height:100%;"></div>
+      <div class="editor-empty" id="editor-empty">
+        <div class="empty-icon">📄</div>
+        <p>Open a file to start editing</p>
+        <p class="muted small">Select a file from the explorer or create a new one</p>
+      </div>
+    </div>
+    <div class="editor-status" id="editor-status">
+      <span id="status-encoding">UTF-8</span>
+      <span id="status-language">Plain Text</span>
+      <span id="status-position">1:1</span>
+      <span id="status-mode" class="chip" style="font-size:.68rem;">manual</span>
     </div>
   </section>
 
-  <!-- ────────────── right: live evidence ────────────── -->
-  <aside class="evidence">
-    <div class="evidence-head">
-      <div class="seg" role="group" aria-label="Evidence view">
-        <button class="seg-btn active" data-view="preview">Live app</button>
-        <button class="seg-btn" data-view="compare">Reference vs actual</button>
-        <button class="seg-btn" data-view="shots">Screenshots</button>
-      </div>
-      <div class="evidence-actions">
-        <button class="icon-btn" id="btn-reload-preview" title="Reload preview">⟳</button>
-        <button class="icon-btn" id="btn-open-preview" title="Open in a new tab">↗</button>
+  <div class="ide-resize-right" id="ide-resize-right" role="separator" aria-label="Resize right panel"></div>
+
+  <!-- RIGHT PANEL: AI Assistant / Agent Activity -->
+  <aside class="ide-right" id="ide-right" aria-label="AI assistant and agent activity">
+    <div class="ide-panel-header">
+      <span class="ide-panel-title" id="right-panel-title">AI Assistant</span>
+      <div class="ide-panel-actions">
+        <button class="icon-btn" id="btn-right-collapse" title="Collapse">↷</button>
       </div>
     </div>
-    <div class="evidence-body" id="evidence-body">
-      <div class="placeholder">The running application will appear here.</div>
+
+    <!-- Mode selector within right panel -->
+    <div class="right-mode-toggle" id="right-mode-toggle" style="padding:8px 12px; border-bottom:1px solid var(--line);">
+      <button class="mode-btn" id="right-mode-manual" data-mode="manual" title="AI Coding Assistant">💬 Code Assist</button>
+      <button class="mode-btn active" id="right-mode-autonomous" data-mode="autonomous" title="Agent Activity">🤖 Agents</button>
     </div>
-    <div class="evidence-foot">
-      <div class="quality-bars" id="quality-bars"></div>
+
+    <!-- Manual Mode: AI Coding Assistant -->
+    <div class="right-section" id="right-manual-mode">
+      <div class="ai-messages" id="ai-messages" role="log" aria-live="polite">
+        <div class="ai-msg ai-welcome">
+          <p>Ask CODRA to explain, fix, generate, refactor, or review code.</p>
+          <p class="muted small">Changes appear as reviewable diffs — nothing is applied without your approval.</p>
+        </div>
+      </div>
+      <form class="ai-composer" id="ai-composer">
+        <textarea id="ai-prompt" rows="2" placeholder="Ask CODRA about your code… (e.g. 'explain this function', 'fix the bug in main.js')"></textarea>
+        <div class="ai-composer-actions">
+          <button type="button" class="icon-btn" id="ai-btn-context" title="Select context files">📎</button>
+          <button type="submit" class="btn primary tiny" id="ai-btn-send">Send</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Autonomous Mode: Agent Activity -->
+    <div class="right-section" id="right-autonomous-mode" style="display:none;">
+      <div class="agent-header">
+        <span class="agent-title">Autonomous Agents</span>
+        <span id="agent-count" class="chip">0</span>
+      </div>
+      <div class="agent-list" id="agent-list">
+        <div class="agent-placeholder">No active agents</div>
+      </div>
+    </div>
+
+    <!-- Diff Review Panel -->
+    <div class="right-section" id="right-diff-panel" style="display:none; border-top:1px solid var(--line);">
+      <div class="diff-header">
+        <span class="diff-title">Proposed Changes</span>
+        <div class="diff-actions">
+          <button class="btn ghost tiny" id="diff-accept-all">Accept All</button>
+          <button class="btn danger ghost tiny" id="diff-reject-all">Reject All</button>
+        </div>
+      </div>
+      <div class="diff-list" id="diff-list">
+        <div class="diff-empty">No pending changes</div>
+      </div>
+    </div>
+
+    <!-- Model & Provider Info -->
+    <div class="right-section" id="right-model-panel" style="border-top:1px solid var(--line); padding:10px 12px;">
+      <div class="model-info">
+        <div class="model-row"><span class="model-label">Provider</span><span id="model-provider" class="model-value">—</span></div>
+        <div class="model-row"><span class="model-label">Model</span><span id="model-name" class="model-value">—</span></div>
+        <div class="model-row"><span class="model-label">Role</span><span id="model-role" class="model-value">coding</span></div>
+      </div>
     </div>
   </aside>
-</main>
 
-<!-- ────────────── new-run dialog ────────────── -->
-<dialog class="modal" id="run-modal">
-  <form method="dialog" id="run-form">
-    <h2>New build</h2>
-    <label class="field">
-      <span>Project</span>
-      <select id="run-project"></select>
-    </label>
-    <label class="field">
-      <span>What should Helix build?</span>
-      <textarea id="run-request" rows="4" placeholder="e.g. Build a dark analytics dashboard with a sidebar, KPI cards, a revenue chart and a recent-activity feed"></textarea>
-    </label>
-    <div class="field">
-      <span>Visual references <small class="muted">(optional — screenshots, mockups)</small></span>
-      <div class="dropzone" id="dropzone">
-        <input type="file" id="run-files" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
-        <p>Drop images here or <button type="button" class="link" id="btn-browse">browse</button></p>
-        <div class="thumbs" id="thumbs"></div>
-      </div>
+</div>
+
+<!-- ════════════════════════════════════════════════════════════════════
+     PREVIEW OVERLAY (toggle mode)
+     ═══════════════════════════════════════════════════════════════════ -->
+<div class="preview-overlay" id="preview-overlay">
+  <div class="preview-header">
+    <span class="preview-title">Application Preview</span>
+    <div class="preview-actions">
+      <button class="icon-btn" id="btn-preview-close" title="Close preview">✕</button>
+      <button class="icon-btn" id="btn-preview-reload" title="Reload">⟳</button>
+      <button class="icon-btn" id="btn-preview-fullscreen" title="Fullscreen">⛶</button>
     </div>
-    <div class="field-row">
-      <label class="field">
-        <span>Mode</span>
-        <select id="run-mode">
-          <option value="autonomous">Autonomous — run to completion</option>
-          <option value="supervised">Supervised — ask me to approve the plan</option>
-        </select>
-      </label>
-      <label class="field narrow">
-        <span>Max iterations</span>
-        <input type="number" id="run-iterations" value="4" min="1" max="10">
-      </label>
+  </div>
+  <div class="preview-viewports" style="padding:0 12px 8px;">
+    <button class="seg-btn active" data-viewport="desktop">Desktop 1440×900</button>
+    <button class="seg-btn" data-viewport="tablet">Tablet 834×1112</button>
+    <button class="seg-btn" data-viewport="mobile">Mobile 390×844</button>
+  </div>
+  <div class="preview-frame-container" id="preview-frame-container">
+    <iframe id="preview-frame" src="" sandbox="allow-scripts allow-same-origin allow-forms" style="width:100%; height:100%; border:0;"></iframe>
+  </div>
+  <div class="preview-foot" id="preview-foot">
+    <span id="preview-status" class="muted small">Preview not running</span>
+  </div>
+</div>
+
+<!-- ════════════════════════════════════════════════════════════════════
+     INTEGRATED TERMINAL (collapsible bottom panel)
+     ═══════════════════════════════════════════════════════════════════ -->
+<div class="terminal-panel" id="terminal-panel" style="display:none;">
+  <div class="terminal-header">
+    <span class="terminal-title">Terminal</span>
+    <div class="terminal-actions">
+      <button class="icon-btn" id="terminal-btn-collapse" title="Collapse">↷</button>
+      <button class="icon-btn" id="terminal-btn-clear" title="Clear">🗑</button>
     </div>
-    <div class="modal-actions">
-      <button class="btn ghost" value="cancel">Cancel</button>
-      <button class="btn primary" id="btn-start-run" value="default">Start build</button>
-    </div>
+  </div>
+  <div class="terminal-output" id="terminal-output"></div>
+  <form class="terminal-input-form" id="terminal-input-form">
+    <input type="text" id="terminal-input" placeholder="Run a command…" autocomplete="off">
+    <button type="submit" class="btn primary tiny">Run</button>
   </form>
+</div>
+
+<!-- Dialogs -->
+<dialog class="modal" id="confirm-modal">
+  <h2 id="confirm-title">Are you sure?</h2>
+  <p id="confirm-message" class="muted"></p>
+  <div class="modal-actions"><button class="btn ghost" id="confirm-cancel">Cancel</button>
+    <button class="btn danger" id="confirm-ok">Confirm</button></div>
 </dialog>
 
-<!-- ────────────── providers dialog ────────────── -->
 <dialog class="modal wide" id="settings-modal">
-  <div class="modal-head">
-    <h2>Providers &amp; models</h2>
-    <button class="icon-btn" id="btn-close-settings">✕</button>
-  </div>
-  <p class="muted small">
-    Credentials are stored server-side with 0600 permissions and never returned to this page —
-    only a masked fingerprint. Without any credentials Helix runs on its built-in deterministic
-    engine, which is also the final fallback in every failover chain.
-  </p>
+  <div class="modal-head"><h2>Providers &amp; models</h2>
+    <button class="icon-btn" id="btn-close-settings" title="Close">✕</button></div>
+  <p class="muted small">Credentials are stored server-side and never returned to this page — only a masked fingerprint.
+   Without any credential CODRA runs on its built-in deterministic engine.</p>
   <div id="provider-editor" class="provider-editor"></div>
   <h3>Catalogue &amp; health</h3>
   <div id="model-table" class="model-table"></div>
   <h3>Routing simulator</h3>
-  <p class="muted small">Pick a capability profile and see exactly which model would win, and why.</p>
   <div class="sim" id="sim-controls"></div>
   <div id="sim-result" class="sim-result"></div>
 </dialog>
 
-<!-- sign-in: shown only when the server answers 401 (token / OIDC deployments) -->
 <dialog class="modal" id="auth-modal">
   <form method="dialog" id="auth-form">
     <h2>Sign in</h2>
-    <p class="muted small">
-      This Helix server requires authentication. Paste an API token (or an access token from
-      your identity provider). It is kept in this page's memory only &mdash; never in browser
-      storage or a cookie &mdash; so it is forgotten when you close the tab.
-    </p>
+    <p class="muted small">This server requires authentication. Paste an API token; it stays in
+      this page's memory only — never in browser storage or a cookie.</p>
     <label class="field">
       <span>Access token</span>
       <input type="password" id="auth-token" autocomplete="off" spellcheck="false"
@@ -186,5 +262,6 @@
 <script src="/static/js/ui.js"></script>
 <script src="/static/js/views.js"></script>
 <script src="/static/js/app.js"></script>
+<script src="/static/js/ide.js"></script>
 </body>
 </html>

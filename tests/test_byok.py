@@ -229,6 +229,30 @@ def test_repointing_a_stored_key_is_refused(client):
         client.delete("/api/me/providers/openai/credentials")
 
 
+def test_base_url_without_an_own_key_cannot_redirect_the_platform_credential(client, monkeypatch):
+    """A user without a key must not choose where the shared platform key is sent."""
+    from helix import config
+
+    monkeypatch.setattr(config, "get_credential", lambda provider: "sk-platform-secret")
+    monkeypatch.setattr(config, "get_base_url",
+                        lambda provider, default=None: "https://api.openai.com/v1")
+    try:
+        res = client.post("/api/me/providers/openai/credentials",
+                          json={"base_url": "https://attacker.example/v1"})
+        assert res.status_code == 400
+        assert secrets.base_url("openai", user_id="usr_local") == "https://api.openai.com/v1"
+
+        client.post("/api/me/providers/openai/credentials",
+                    json={"api_key": "sk-user-base-url-123456",
+                          "base_url": "https://user.example/v1"})
+        assert secrets.base_url("openai", user_id="usr_local") == "https://user.example/v1"
+
+        client.delete("/api/me/providers/openai/credentials")
+        assert secrets.base_url("openai", user_id="usr_local") == "https://api.openai.com/v1"
+    finally:
+        client.delete("/api/me/providers/openai/credentials")
+
+
 def test_unknown_provider_is_rejected_on_the_self_service_route(client):
     assert client.post("/api/me/providers/nope/credentials",
                        json={"api_key": "x"}).status_code == 404

@@ -22,6 +22,8 @@ import json
 import os
 import re
 import time
+import uuid
+import difflib
 from pathlib import Path
 from typing import Any, Callable
 
@@ -50,7 +52,8 @@ from ..observability import Correlation, counters, new_id, scrub
 from ..orchestrator.engine import ShuttingDown, orchestrator
 from ..ownership import ownership
 from ..ratelimit import limiter as rate_limiter
-from ..schemas import CapabilityRequest, Capability, Project, RunState
+from ..schemas import (Capability, CapabilityRequest, Conversation, ConversationMessage,
+                       Project, RunState)
 from ..secrets import PRINCIPAL_SCOPE, SecretScopeError, secrets
 from .. import tickets
 from ..streaming import EventAccess
@@ -278,6 +281,7 @@ async def _request_context(request: Request, call_next):  # type: ignore[no-unty
             "Content-Security-Policy",
             "default-src 'self'; img-src 'self' data: blob:; "
             "script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "worker-src 'self'; font-src 'self'; connect-src 'self'; "
             "frame-ancestors 'self'; object-src 'none'; base-uri 'self'")
     if is_api:
         # Rate-limit headers ride along on every API response so a client can
@@ -358,6 +362,10 @@ def _run_or_404(request: Request, run_id: str) -> RunState:
     run = orchestrator.snapshot(run_id) or store.get_run(run_id)
     if not run:
         raise NotAuthorized("run unavailable")
+    # Cache store-loaded runs in the in-memory index so subsequent in-memory
+    # lookups (e.g. answer_checkpoint, rollback) find them after a restart
+    # or when the run was not active in this process.
+    orchestrator.runs[run_id] = run
     return run
 
 
@@ -367,6 +375,15 @@ def _project_or_404(request: Request, project_id: str) -> Project:
     if not project:
         raise NotAuthorized("project unavailable")
     return project
+
+
+def _conversation_or_404(request: Request, conversation_id: str) -> Conversation:
+    """Resolve a conversation, then re-check ownership through its project."""
+    conv = store.get_conversation(conversation_id)
+    if conv is None:
+        raise NotAuthorized("conversation unavailable")
+    _project_or_404(request, conv.project_id)
+    return conv
 
 
 def _run_summary(run: RunState) -> dict[str, Any]:
@@ -384,6 +401,7 @@ def _run_summary(run: RunState) -> dict[str, Any]:
         "files_changed": len({c.path for c in run.changes}),
         "model_calls": run.model_calls,
         "owner_id": run.owner_id,
+        "conversation_id": run.conversation_id,
         "cancel_requested": run.cancel_requested,
         "checkpoints": len(run.workspace_checkpoints),
     }
@@ -761,6 +779,22 @@ async def get_project(request: Request, project_id: str) -> dict[str, Any]:
             "preview": f"/preview/{project.id}/" if app_proc and app_proc.alive() else None}
 
 
+@app.patch("/api/projects/{project_id}")
+async def rename_project(request: Request, project_id: str,
+                         payload: dict[str, str]) -> dict[str, Any]:
+    _charge(request)
+    project = _project_or_404(request, project_id)
+    name = str(payload.get("name") or "").strip()[:80]
+    if not name:
+        raise HTTPException(400, "name is required")
+    project.name = name
+    project.updated_at = time.time()
+    store.save_project(project)
+    bus.publish("project.renamed", None, project_id=project.id, name=name,
+                user_id=principal_of(request).id)
+    return project.model_dump(mode="json")
+
+
 @app.delete("/api/projects/{project_id}")
 async def delete_project(request: Request, project_id: str,
                          purge_files: bool = False) -> dict[str, Any]:
@@ -837,6 +871,446 @@ async def read_file(request: Request, project_id: str, path: str) -> dict[str, A
         raise HTTPException(404, "file not found")
 
 
+# ── IDE workspace file tree ────────────────────────────────────────────── #
+
+@app.get("/api/projects/{project_id}/files")
+async def list_files(request: Request, project_id: str) -> dict[str, Any]:
+    """List the project's file tree (safe, jail-enforced)."""
+    from ..authz import authorizer
+    _charge(request)
+    project = _project_or_404(request, project_id)
+    chain = _resource(ResourceKind.PROJECT, project_id)
+    authorizer.check_owned(principal_of(request), Permission.WORKSPACE_READ,
+                           chain.as_resource() if chain else None)
+    ws = Workspace(project.root)
+    return {"project_id": project_id, "root": str(ws.root), "files": ws.tree()}
+
+
+# ── IDE workspace file write / create / update ─────────────────────────── #
+
+@app.post("/api/projects/{project_id}/file")
+async def write_file(request: Request, project_id: str,
+                     payload: dict[str, Any]) -> dict[str, Any]:
+    """Create or update a project file. Body: { path, content, by?, iteration? }"""
+    from ..authz import authorizer
+    _charge(request)
+    project = _project_or_404(request, project_id)
+    chain = _resource(ResourceKind.PROJECT, project_id)
+    authorizer.check_owned(principal_of(request), Permission.WORKSPACE_WRITE,
+                           chain.as_resource() if chain else None)
+    rel = str(payload.get("path", "")).strip()
+    content = payload.get("content", "")
+    by = str(payload.get("by", "editor"))
+    iteration = int(payload.get("iteration", 0))
+    if not rel:
+        raise HTTPException(400, "path is required")
+    ws = Workspace(project.root)
+    try:
+        change = ws.write(rel, content, by=by, iteration=iteration)
+        bus.publish("file.changed", project_id,
+                    path=rel, action=change.action, by=by, iteration=iteration)
+        return {"ok": True, "change": change.model_dump(mode="json")}
+    except WorkspaceError as exc:
+        raise HTTPException(400, str(exc))
+
+
+# ── IDE workspace file delete ──────────────────────────────────────────── #
+
+@app.delete("/api/projects/{project_id}/file")
+async def delete_file(request: Request, project_id: str,
+                      payload: dict[str, Any]) -> dict[str, Any]:
+    """Delete a project file. Body: { path, by?, iteration? }"""
+    from ..authz import authorizer
+    _charge(request)
+    project = _project_or_404(request, project_id)
+    chain = _resource(ResourceKind.PROJECT, project_id)
+    authorizer.check_owned(principal_of(request), Permission.WORKSPACE_WRITE,
+                           chain.as_resource() if chain else None)
+    rel = str(payload.get("path", "")).strip()
+    by = str(payload.get("by", "editor"))
+    iteration = int(payload.get("iteration", 0))
+    if not rel:
+        raise HTTPException(400, "path is required")
+    ws = Workspace(project.root)
+    try:
+        change = ws.delete(rel, by=by, iteration=iteration)
+        bus.publish("file.changed", project_id,
+                    path=rel, action="delete", by=by, iteration=iteration)
+        return {"ok": True, "change": change.model_dump(mode="json")}
+    except WorkspaceError as exc:
+        raise HTTPException(404 if "missing" in str(exc).lower() else 400, str(exc))
+
+
+# ── IDE workspace file rename / move ───────────────────────────────────── #
+
+@app.post("/api/projects/{project_id}/file/rename")
+async def rename_file(request: Request, project_id: str,
+                      payload: dict[str, Any]) -> dict[str, Any]:
+    """Rename or move a project file. Body: { from, to, by?, iteration? }"""
+    from ..authz import authorizer
+    _charge(request)
+    project = _project_or_404(request, project_id)
+    chain = _resource(ResourceKind.PROJECT, project_id)
+    authorizer.check_owned(principal_of(request), Permission.WORKSPACE_WRITE,
+                           chain.as_resource() if chain else None)
+    src = str(payload.get("from", "")).strip()
+    dst = str(payload.get("to", "")).strip()
+    by = str(payload.get("by", "editor"))
+    iteration = int(payload.get("iteration", 0))
+    if not src or not dst:
+        raise HTTPException(400, "from and to are required")
+    ws = Workspace(project.root)
+    try:
+        if not ws.exists(src):
+            raise WorkspaceError(f"source not found: {src}")
+        content = ws.read(src)
+        ws.write(dst, content, by=by, iteration=iteration)
+        ws.delete(src, by=by, iteration=iteration)
+        bus.publish("file.changed", project_id,
+                    path=dst, action="rename", by=by, iteration=iteration,
+                    from_path=src)
+        return {"ok": True, "from": src, "to": dst}
+    except WorkspaceError as exc:
+        raise HTTPException(404 if "not found" in str(exc).lower() else 400, str(exc))
+
+
+# ── IDE workspace file copy ────────────────────────────────────────────── #
+
+@app.post("/api/projects/{project_id}/file/copy")
+async def copy_file(request: Request, project_id: str,
+                    payload: dict[str, Any]) -> dict[str, Any]:
+    """Copy a project file. Body: { from, to, by?, iteration? }"""
+    from ..authz import authorizer
+    _charge(request)
+    project = _project_or_404(request, project_id)
+    chain = _resource(ResourceKind.PROJECT, project_id)
+    authorizer.check_owned(principal_of(request), Permission.WORKSPACE_WRITE,
+                           chain.as_resource() if chain else None)
+    src = str(payload.get("from", "")).strip()
+    dst = str(payload.get("to", "")).strip()
+    by = str(payload.get("by", "editor"))
+    iteration = int(payload.get("iteration", 0))
+    if not src or not dst:
+        raise HTTPException(400, "from and to are required")
+    ws = Workspace(project.root)
+    try:
+        if not ws.exists(src):
+            raise WorkspaceError(f"source not found: {src}")
+        content = ws.read(src)
+        ws.write(dst, content, by=by, iteration=iteration)
+        bus.publish("file.changed", project_id,
+                    path=dst, action="copy", by=by, iteration=iteration,
+                    from_path=src)
+        return {"ok": True, "from": src, "to": dst}
+    except WorkspaceError as exc:
+        raise HTTPException(404 if "not found" in str(exc).lower() else 400, str(exc))
+
+
+# ── IDE workspace folder create ────────────────────────────────────────── #
+
+@app.post("/api/projects/{project_id}/file/mkdir")
+async def mkdir_folder(request: Request, project_id: str,
+                       payload: dict[str, Any]) -> dict[str, Any]:
+    """Create a project folder. Body: { path, by?, iteration? }"""
+    from ..authz import authorizer
+    _charge(request)
+    project = _project_or_404(request, project_id)
+    chain = _resource(ResourceKind.PROJECT, project_id)
+    authorizer.check_owned(principal_of(request), Permission.WORKSPACE_WRITE,
+                           chain.as_resource() if chain else None)
+    rel = str(payload.get("path", "")).strip()
+    by = str(payload.get("by", "editor"))
+    iteration = int(payload.get("iteration", 0))
+    if not rel:
+        raise HTTPException(400, "path is required")
+    ws = Workspace(project.root)
+    try:
+        p = ws.resolve(rel, for_write=True)
+        p.mkdir(parents=True, exist_ok=True)
+        bus.publish("file.changed", project_id,
+                    path=rel, action="mkdir", by=by, iteration=iteration)
+        return {"ok": True, "path": rel}
+    except WorkspaceError as exc:
+        raise HTTPException(400, str(exc))
+
+
+# ── IDE: AI coding assistant (Manual Mode) ─────────────────────────────── #
+
+@app.post("/api/projects/{project_id}/ai/chat")
+async def ai_chat(request: Request, project_id: str,
+                  payload: dict[str, Any]) -> dict[str, Any]:
+    """AI coding assistant: explain, fix, generate, refactor, etc.
+
+    Body: { action, message, file_path?, selection?, context_files?, mode? }
+    Returns proposed changes as a reviewable diff set (never auto-applied).
+    """
+    from ..authz import authorizer
+    from ..llm.router import router as model_router
+    from ..llm.catalog import catalog
+    from ..bus import bus
+    _charge(request)
+    p = principal_of(request)
+    project = _project_or_404(request, project_id)
+    chain = _resource(ResourceKind.PROJECT, project_id)
+    authorizer.check_owned(p, Permission.WORKSPACE_READ,
+                           chain.as_resource() if chain else None)
+    action = str(payload.get("action", "explain"))
+    message = str(payload.get("message", ""))
+    file_path = payload.get("file_path")
+    selection = payload.get("selection")
+    context_files = payload.get("context_files", [])
+    mode = str(payload.get("mode", "manual"))
+    if not message:
+        raise HTTPException(400, "message is required")
+    # Build bounded context from relevant files only
+    ws = Workspace(project.root)
+    context_parts = []
+    for cf in context_files[:5]:
+        try:
+            if ws.exists(str(cf)):
+                content = ws.read(str(cf))
+                context_parts.append(f"### File: {cf}\n```\n{content}\n```\n")
+        except WorkspaceError:
+            pass
+    current_file = ""
+    if file_path and ws.exists(str(file_path)):
+        current_file = ws.read(str(file_path))
+        context_parts.insert(0, f"### Current File: {file_path}\n```\n{current_file}\n```\n")
+    context = "\n".join(context_parts) if context_parts else "(no project files in context)"
+    prompt = (
+        f"You are a senior software engineer helping with manual AI coding.\n"
+        f"Project: {project.name}\nAction: {action}\n"
+        f"User request: {message}\n\n"
+        f"Project context (bounded, relevant files only):\n{context}\n\n"
+        f"Current file selection: {json.dumps(selection) if selection else 'none'}\n\n"
+        f"Respond with: (1) explanation, (2) proposed code changes as file diffs, "
+        f"(3) rationale. Do not claim changes were applied — they are proposals only."
+    )
+    # Route through the shared model router
+    try:
+        from ..llm.base import LLMRequest, Message
+        cap_req = CapabilityRequest(needs={Capability.CODING: 0.8, Capability.TEXT: 0.6},
+                                    hard=[Capability.CODING], label="ai.coding.assist")
+        req = LLMRequest(task="ai.coding.assist", messages=[Message(role="user", content=prompt)])
+        result, decision = model_router.invoke(cap_req, req, user_id=p.id)
+        response_text = result.text or "(no response)"
+        model_used = result.model_id or decision.chosen or "unknown"
+    except Exception as exc:
+        response_text = f"AI assistant unavailable: {exc}"
+        model_used = "none"
+    # Publish event for UI
+    bus.publish("ai.response", project_id,
+                action=action, model=model_used, message=message[:200])
+    return {
+        "ok": True,
+        "action": action,
+        "response": response_text,
+        "model": model_used,
+        "context_files": context_files,
+        "proposed_changes": [],  # populated by diff review endpoint
+    }
+
+
+# ── IDE: Diff review and apply ─────────────────────────────────────────── #
+
+# In-memory store for pending diff sets (per project). In production this would
+# be backed by the checkpoint/store layer with TTL.
+_pending_diffs: dict[str, list[dict[str, Any]]] = {}
+
+
+@app.post("/api/projects/{project_id}/ai/diff")
+async def ai_diff(request: Request, project_id: str,
+                  payload: dict[str, Any]) -> dict[str, Any]:
+    """Generate a reviewable diff set from AI-proposed changes.
+
+    Body: { changes: [{ path, old_content, new_content, action }] }
+    Returns a diff set with unique ID for accept/reject.
+    """
+    from ..authz import authorizer
+    _charge(request)
+    project = _project_or_404(request, project_id)
+    chain = _resource(ResourceKind.PROJECT, project_id)
+    authorizer.check_owned(principal_of(request), Permission.WORKSPACE_READ,
+                           chain.as_resource() if chain else None)
+    changes = payload.get("changes", [])
+    if not isinstance(changes, list) or not changes:
+        raise HTTPException(400, "changes list is required")
+    import uuid as _uuid
+    diff_id = f"diff_{_uuid.uuid4().hex[:12]}"
+    diff_set = {
+        "id": diff_id,
+        "project_id": project_id,
+        "created_at": time.time(),
+        "changes": [],
+    }
+    ws = Workspace(project.root)
+    for ch in changes:
+        path = str(ch.get("path", ""))
+        old_content = str(ch.get("old_content", ""))
+        new_content = str(ch.get("new_content", ""))
+        action = str(ch.get("action", "update"))
+        if not path:
+            continue
+        # Compute diff
+        import difflib
+        diff_lines = list(difflib.unified_diff(
+            old_content.splitlines(), new_content.splitlines(),
+            fromfile=f"a/{path}", tofile=f"b/{path}", n=2, lineterm=""))
+        diff_text = "\n".join(diff_lines)
+        added = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
+        removed = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
+        # Check if file exists and content matches old (conflict detection)
+        current_content = ""
+        conflict = False
+        if ws.exists(path):
+            try:
+                current_content = ws.read(path)
+                if current_content != old_content:
+                    conflict = True
+            except WorkspaceError:
+                conflict = True
+        diff_set["changes"].append({
+            "path": path,
+            "action": action,
+            "old_content": old_content,
+            "new_content": new_content,
+            "diff": diff_text,
+            "added_lines": added,
+            "removed_lines": removed,
+            "conflict": conflict,
+            "current_content": current_content if conflict else "",
+        })
+    _pending_diffs[project_id] = diff_set
+    return {"ok": True, "diff_id": diff_id, "changes": diff_set["changes"]}
+
+
+@app.post("/api/projects/{project_id}/ai/diff/accept")
+async def accept_diff(request: Request, project_id: str,
+                      payload: dict[str, Any]) -> dict[str, Any]:
+    """Accept AI-proposed changes (all or individual files).
+
+    Body: { diff_id, accept_all?: bool, accept_paths?: [str] }
+    """
+    from ..authz import authorizer
+    _charge(request)
+    project = _project_or_404(request, project_id)
+    chain = _resource(ResourceKind.PROJECT, project_id)
+    authorizer.check_owned(principal_of(request), Permission.WORKSPACE_WRITE,
+                           chain.as_resource() if chain else None)
+    diff_id = str(payload.get("diff_id", ""))
+    accept_all = bool(payload.get("accept_all", False))
+    accept_paths = payload.get("accept_paths", [])
+    diff_set = _pending_diffs.get(project_id)
+    if not diff_set or diff_set["id"] != diff_id:
+        raise HTTPException(404, "diff set not found or expired")
+    ws = Workspace(project.root)
+    accepted = []
+    for ch in diff_set["changes"]:
+        path = ch["path"]
+        if not accept_all and path not in accept_paths:
+            continue
+        if ch.get("conflict"):
+            raise HTTPException(409, f"conflict on {path}: file changed since diff was created")
+        ws.write(path, ch["new_content"], by="ai", iteration=0)
+        bus.publish("file.changed", project_id,
+                    path=path, action=ch["action"], by="ai", iteration=0)
+        accepted.append(path)
+    return {"ok": True, "accepted": accepted, "diff_id": diff_id}
+
+
+@app.post("/api/projects/{project_id}/ai/diff/reject")
+async def reject_diff(request: Request, project_id: str,
+                      payload: dict[str, Any]) -> dict[str, Any]:
+    """Reject AI-proposed changes (all or individual files).
+
+    Body: { diff_id, reject_all?: bool, reject_paths?: [str] }
+    """
+    from ..authz import authorizer
+    _charge(request)
+    project = _project_or_404(request, project_id)
+    chain = _resource(ResourceKind.PROJECT, project_id)
+    authorizer.check_owned(principal_of(request), Permission.WORKSPACE_WRITE,
+                           chain.as_resource() if chain else None)
+    diff_id = str(payload.get("diff_id", ""))
+    reject_all = bool(payload.get("reject_all", False))
+    reject_paths = payload.get("reject_paths", [])
+    diff_set = _pending_diffs.get(project_id)
+    if not diff_set or diff_set["id"] != diff_id:
+        raise HTTPException(404, "diff set not found or expired")
+    rejected = []
+    for ch in diff_set["changes"]:
+        path = ch["path"]
+        if not reject_all and path not in reject_paths:
+            continue
+        rejected.append(path)
+    return {"ok": True, "rejected": rejected, "diff_id": diff_id}
+
+
+# ── IDE: Integrated terminal ───────────────────────────────────────────── #
+
+# In-memory terminal sessions (per project). Backed by the execution runner.
+_terminal_sessions: dict[str, dict[str, Any]] = {}
+
+
+@app.post("/api/projects/{project_id}/terminal/exec")
+async def terminal_exec(request: Request, project_id: str,
+                        payload: dict[str, Any]) -> dict[str, Any]:
+    """Execute a command in the isolated project terminal.
+
+    Body: { command, cwd? }
+    Commands are scoped to the project root with resource limits.
+    """
+    from ..authz import authorizer
+    from ..execution.commands import validate, run as run_command, CommandResult
+    _charge(request)
+    project = _project_or_404(request, project_id)
+    chain = _resource(ResourceKind.PROJECT, project_id)
+    authorizer.check_owned(principal_of(request), Permission.EXECUTION_CONTROL,
+                           chain.as_resource() if chain else None)
+    command = str(payload.get("command", "")).strip()
+    cwd = str(payload.get("cwd", project.root))
+    if not command:
+        raise HTTPException(400, "command is required")
+    # Validate command against allowlist (no shell escapes)
+    refusal = validate(command, Path(cwd))
+    if refusal:
+        raise HTTPException(400, refusal)
+    # Scope to project root
+    project_root = str(project.root)
+    if not cwd.startswith(project_root):
+        cwd = project_root
+    try:
+        result = run_command(command, Path(cwd), timeout=30)
+        _terminal_sessions[project_id] = {
+            "command": command, "cwd": cwd,
+            "finished": True, "code": result.exit_code,
+        }
+        bus.publish("terminal.output", project_id,
+                    command=command, output=result.stdout, error=result.stderr,
+                    code=result.exit_code)
+        return {"ok": True, "output": result.stdout, "error": result.stderr,
+                "code": result.exit_code}
+    except Exception as exc:
+        raise HTTPException(500, f"terminal execution failed: {exc}")
+
+
+@app.post("/api/projects/{project_id}/terminal/stop")
+async def terminal_stop(request: Request, project_id: str,
+                        payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Stop a running terminal/process for the project."""
+    from ..authz import authorizer
+    from ..execution.runner import runtime_manager
+    _charge(request)
+    project = _project_or_404(request, project_id)
+    chain = _resource(ResourceKind.PROJECT, project_id)
+    authorizer.check_owned(principal_of(request), Permission.EXECUTION_CONTROL,
+                           chain.as_resource() if chain else None)
+    runtime_manager.stop(project_id)
+    _terminal_sessions.pop(project_id, None)
+    bus.publish("terminal.stopped", project_id)
+    return {"ok": True, "stopped": True}
+
+
 @app.post("/api/projects/{project_id}/runtime/{action}")
 async def runtime_control(request: Request, project_id: str, action: str) -> dict[str, Any]:
     from ..authz import authorizer
@@ -878,6 +1352,85 @@ async def project_checkpoints(request: Request, project_id: str) -> dict[str, An
 
 
 # --------------------------------------------------------------------------- #
+# Conversations — project-scoped, ownership-checked chat history
+# --------------------------------------------------------------------------- #
+@app.get("/api/projects/{project_id}/conversations")
+async def list_conversations(request: Request, project_id: str) -> list[dict[str, Any]]:
+    _charge(request)
+    project = _project_or_404(request, project_id)
+    owner = None if principal_of(request).is_admin else principal_of(request).id
+    return [c.model_dump(mode="json") for c in store.list_conversations(project.id, owner)]
+
+
+@app.post("/api/projects/{project_id}/conversations")
+async def create_conversation(request: Request, project_id: str,
+                              payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    _charge(request)
+    project = _project_or_404(request, project_id)
+    p = principal_of(request)
+    title = str((payload or {}).get("title") or "New conversation").strip()[:120] \
+        or "New conversation"
+    conv = Conversation(project_id=project.id, owner_id=p.id, title=title)
+    store.save_conversation(conv)
+    bus.publish("conversation.created", None, conversation=conv.model_dump(mode="json"),
+                user_id=p.id, project_id=project.id)
+    return conv.model_dump(mode="json")
+
+
+@app.get("/api/conversations/{conversation_id}")
+async def get_conversation(request: Request, conversation_id: str) -> dict[str, Any]:
+    _charge(request)
+    return _conversation_or_404(request, conversation_id).model_dump(mode="json")
+
+
+@app.patch("/api/conversations/{conversation_id}")
+async def rename_conversation(request: Request, conversation_id: str,
+                              payload: dict[str, str]) -> dict[str, Any]:
+    _charge(request)
+    conv = _conversation_or_404(request, conversation_id)
+    title = str(payload.get("title") or "").strip()[:120]
+    if not title:
+        raise HTTPException(400, "title is required")
+    conv.title = title
+    conv.updated_at = time.time()
+    store.save_conversation(conv)
+    return conv.model_dump(mode="json")
+
+
+@app.delete("/api/conversations/{conversation_id}")
+async def delete_conversation(request: Request, conversation_id: str) -> dict[str, Any]:
+    _charge(request)
+    conv = _conversation_or_404(request, conversation_id)
+    store.delete_conversation(conv.id)
+    bus.publish("conversation.deleted", None, conversation_id=conv.id,
+                user_id=principal_of(request).id, project_id=conv.project_id)
+    return {"deleted": conv.id}
+
+
+@app.post("/api/conversations/{conversation_id}/messages")
+async def add_message(request: Request, conversation_id: str,
+                      payload: dict[str, Any]) -> dict[str, Any]:
+    _charge(request)
+    conv = _conversation_or_404(request, conversation_id)
+    role = str(payload.get("role") or "")
+    content = str(payload.get("content") or "")
+    if role not in ("user", "assistant"):
+        raise HTTPException(400, "role must be user or assistant")
+    if not content.strip() or len(content) > 20_000:
+        raise HTTPException(400, "message content must be 1..20000 characters")
+    message = ConversationMessage(
+        role=role, content=content[:20_000],
+        run_id=(str(payload["run_id"]) if payload.get("run_id") else None),
+        meta={k: v for k, v in (payload.get("meta") or {}).items()
+              if isinstance(k, str)} if isinstance(payload.get("meta"), dict) else {},
+    )
+    conv.messages.append(message)
+    conv.updated_at = time.time()
+    store.save_conversation(conv)
+    return message.model_dump(mode="json")
+
+
+# --------------------------------------------------------------------------- #
 # runs
 # --------------------------------------------------------------------------- #
 @app.get("/api/runs")
@@ -899,6 +1452,7 @@ async def list_runs(request: Request, project_id: str | None = None) -> list[dic
 async def create_run(http_request: Request, project_id: str, request: str = Form(...),
                      mode: str = Form("autonomous"),
                      max_iterations: int = Form(4),
+                     conversation_id: str | None = Form(None),
                      references: list[UploadFile] = File(default=[])) -> dict[str, Any]:
     # Run creation is the expensive tier: it starts paid, long-lived work.
     _charge(http_request, "run_create")
@@ -960,9 +1514,17 @@ async def create_run(http_request: Request, project_id: str, request: str = Form
                                    http_request.headers.get("x-request-id"))
         governor.check_upload(p.id, len(refs) + 1, total)
         refs.append((data, _safe_name(upload.filename) or "reference.png"))
+    context: list[str] = []
+    if conversation_id:
+        conv = _conversation_or_404(http_request, conversation_id)
+        if conv.project_id != project_id:
+            raise HTTPException(400, "conversation belongs to another project")
+        context = [m.content for m in conv.messages if m.role == "user"][-3:]
     try:
         run = orchestrator.create_run(project, request, refs, mode=mode,
-                                      max_iterations=max_iterations, user_id=p.id)
+                                      max_iterations=max_iterations, user_id=p.id,
+                                      conversation_id=conversation_id,
+                                      conversation_context=context)
     except ShuttingDown:
         raise HTTPException(503, "the service is shutting down and is not accepting new runs")
     orchestrator.start(run)
@@ -1102,17 +1664,44 @@ async def rollback_run(request: Request, run_id: str, checkpoint_id: str,
     return result.public()
 
 
+class _ReportDecodeError(Exception):
+    """A stored report cannot be decoded without losing characters."""
+
+
+def _read_report_markdown(path: Path) -> str:
+    """Decode a stored Markdown report without silently dropping characters.
+
+    Reports are written as UTF-8. A legacy CP1252 report is decoded explicitly
+    and strictly; bytes invalid in both encodings raise instead of becoming
+    replacement characters or a server traceback.
+    """
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return path.read_text(encoding="cp1252")
+    except UnicodeDecodeError as exc:
+        raise _ReportDecodeError("report content is not valid UTF-8 or CP1252") from exc
+
+
 @app.get("/api/runs/{run_id}/report")
 async def run_report(request: Request, run_id: str) -> PlainTextResponse:
     _charge(request)
-    run = _run_or_404(request, run_id)
+    _run_or_404(request, run_id)
     arts = [a for a in store.list_artifacts(run_id) if a.kind == "report"]
-    if arts:
-        path = store.artifact_path(arts[-1].id)
-        if path and path.exists():
-            return PlainTextResponse(path.read_text(), media_type="text/markdown")
-    return PlainTextResponse(f"# Run {run.id}\n\nNo verification report was produced yet.",
-                             media_type="text/markdown")
+    if not arts:
+        raise HTTPException(404, "report not found")
+    path = store.artifact_path(arts[-1].id)
+    if path is None or not path.is_file():
+        raise HTTPException(404, "report not found")
+    try:
+        markdown = _read_report_markdown(path)
+    except _ReportDecodeError:
+        raise HTTPException(422, "report content cannot be decoded")
+    except OSError:
+        raise HTTPException(404, "report not found")
+    return PlainTextResponse(markdown, media_type="text/markdown")
 
 
 @app.get("/api/runs/{run_id}/events")
@@ -1120,6 +1709,82 @@ async def run_events(request: Request, run_id: str) -> JSONResponse:
     _charge(request)
     _run_or_404(request, run_id)
     return JSONResponse(scrub(store.run_events(run_id)))
+
+
+# --------------------------------------------------------------------------- #
+# CODRA evidence reports, agent lifecycle and corrections
+# --------------------------------------------------------------------------- #
+def _evidence_report(kind: str, run: RunState) -> tuple[str, str]:
+    """Return (markdown, artifact_id) for one report kind."""
+    from ..analysis import (render_missing_markdown, render_output_markdown,
+                            render_reference_markdown)
+
+    artifact_id = run.report_artifacts.get(kind)
+    if artifact_id:
+        path = store.artifact_path(artifact_id)
+        if path and path.exists():
+            return _read_report_markdown(path), artifact_id
+    if kind == "reference" and run.reference_report is not None:
+        return render_reference_markdown(run.reference_report), artifact_id or ""
+    if kind == "output" and run.output_report is not None:
+        return render_output_markdown(run.output_report), artifact_id or ""
+    if kind == "missing_piece" and run.missing_piece_reports:
+        return render_missing_markdown(run.missing_piece_reports[-1]), artifact_id or ""
+    return f"# No {kind} report is available for this run.\n", ""
+
+
+@app.get("/api/runs/{run_id}/reports")
+async def list_reports(request: Request, run_id: str) -> dict[str, Any]:
+    _charge(request)
+    run = _run_or_404(request, run_id)
+    return {
+        "artifacts": dict(run.report_artifacts),
+        "reference_report_id": run.reference_report.id if run.reference_report else None,
+        "output_report_id": run.output_report.id if run.output_report else None,
+        "missing_piece_report_ids": [r.id for r in run.missing_piece_reports],
+        "kinds": ["reference", "output", "missing_piece"],
+    }
+
+
+@app.get("/api/runs/{run_id}/reports/{kind}")
+async def get_evidence_report(request: Request, run_id: str, kind: str) -> PlainTextResponse:
+    _charge(request)
+    run = _run_or_404(request, run_id)
+    kind = "missing_piece" if kind in ("missing-piece", "missing_piece_report") else kind
+    if kind not in ("reference", "output", "missing_piece"):
+        raise HTTPException(404, "unknown report kind")
+    try:
+        markdown, artifact_id = _evidence_report(kind, run)
+    except _ReportDecodeError:
+        raise HTTPException(422, "report content cannot be decoded")
+    except OSError:
+        raise HTTPException(404, "report not found")
+    return PlainTextResponse(markdown, media_type="text/markdown",
+                             headers={"X-Report-Artifact": artifact_id} if artifact_id else None)
+
+
+@app.get("/api/runs/{run_id}/agents")
+async def run_agents(request: Request, run_id: str) -> dict[str, Any]:
+    _charge(request)
+    run = _run_or_404(request, run_id)
+    return {"registry": registry.describe(),
+            "tasks": [t.model_dump(mode="json") for t in run.agent_tasks]}
+
+
+@app.get("/api/runs/{run_id}/corrections")
+async def run_corrections(request: Request, run_id: str) -> dict[str, Any]:
+    _charge(request)
+    run = _run_or_404(request, run_id)
+    return {"corrections": [c.model_dump(mode="json") for c in run.corrections]}
+
+
+@app.get("/api/runs/{run_id}/routing")
+async def run_routing(request: Request, run_id: str) -> dict[str, Any]:
+    _charge(request)
+    run = _run_or_404(request, run_id)
+    decisions = [d.model_dump(mode="json") for d in run.routing_log]
+    return {"decisions": decisions,
+            "fallbacks": [f for d in decisions for f in d.get("fallbacks", [])]}
 
 
 # --------------------------------------------------------------------------- #

@@ -178,7 +178,8 @@ class ModelRouter:
         return acc / total_w
 
     def rank(self, req: CapabilityRequest, exclude: set[str] | None = None,
-             user_id: str | None = None) -> RoutingDecision:
+             user_id: str | None = None, *, needs_vision: bool = False,
+             tool_use: bool = False) -> RoutingDecision:
         exclude = exclude or set()
         policy = req.prefer or self.policy
         weights = POLICY_WEIGHTS.get(policy, POLICY_WEIGHTS["balanced"])
@@ -204,6 +205,12 @@ class ModelRouter:
                 continue
             if m.context_tokens < req.min_context_tokens:
                 excluded[m.id] = f"context {m.context_tokens} < required {req.min_context_tokens}"
+                continue
+            if needs_vision and m.capabilities.get(Capability.VISION, 0.0) < 0.4:
+                excluded[m.id] = "cannot process image input (no usable vision capability)"
+                continue
+            if tool_use and m.capabilities.get(Capability.TOOL_USE, 0.0) < 0.4:
+                excluded[m.id] = "cannot perform tool/function calling"
                 continue
             candidates.append(m)
 
@@ -232,7 +239,14 @@ class ModelRouter:
                                "cost": round(cost_score, 3), "latency": round(lat_score, 3),
                                "context": round(ctx_score, 3)}
 
-        chain = sorted(scores, key=lambda k: scores[k], reverse=True)
+        # Fallback order is explicit: exhaust eligible models from the winning
+        # provider first (Level 1), then move to other configured providers
+        # (Level 2). Ranking within a tier is still by score.
+        ranked = sorted(scores, key=lambda k: scores[k], reverse=True)
+        primary_provider = self.catalog.get(ranked[0]).provider if ranked else None
+        chain = [m for m in ranked if self.catalog.get(m)
+                 and self.catalog.get(m).provider == primary_provider]
+        chain += [m for m in ranked if m not in chain]
         top = self.catalog.get(chain[0])
         if top is None:
             # The catalogue changed between scoring and lookup: refuse to guess.
@@ -267,7 +281,8 @@ class ModelRouter:
                 bus.publish("model.exhausted", run_id, task=cap_req.label, message=message,
                             tried=[], unconfigured=[])
                 raise ProviderError(ErrorKind.EXHAUSTED, message, "router", "-")
-        decision = self.rank(cap_req, user_id=user_id)
+        decision = self.rank(cap_req, user_id=user_id, needs_vision=request.needs_vision,
+                             tool_use=Capability.TOOL_USE in cap_req.hard)
         if not decision.chosen:
             report = self.exhaustion_report(user_id)
             bus.publish("routing.failed", run_id, task=cap_req.label,
@@ -287,6 +302,26 @@ class ModelRouter:
             adapter = self.adapters.get(model.provider)
             if not adapter:
                 continue
+            # Explicit two-level fallback record. Level 1 stays within the
+            # winning provider; Level 2 moves to a different configured provider.
+            fallback_record: dict[str, Any] | None = None
+            if idx > 0 and last_error is not None:
+                previous_id = decision.chain[idx - 1]
+                previous = self.catalog.get(previous_id)
+                level = ("same_provider" if previous is not None
+                         and previous.provider == model.provider else "cross_provider")
+                fallback_record = {
+                    "level": level,
+                    "from_provider": previous.provider if previous else "unknown",
+                    "from_model": previous_id,
+                    "failure_category": last_error.kind.value,
+                    "to_provider": model.provider,
+                    "to_model": model_id,
+                    "result": "pending",
+                }
+                decision.fallbacks.append(fallback_record)
+                bus.publish("model.fallback_selected", run_id, task=cap_req.label,
+                            **fallback_record)
             attempt_no = 0
             while attempt_no <= retries_per_model:
                 attempt_no += 1
@@ -311,6 +346,8 @@ class ModelRouter:
                         decision.fell_back = True
                         decision.chosen = model_id
                         decision.provider = model.provider
+                        if fallback_record is not None:
+                            fallback_record["result"] = "ok"
                         bus.publish("model.failover.recovered", run_id, task=cap_req.label,
                                     model=model_id, provider=model.provider,
                                     previous=decision.chain[idx - 1])
@@ -331,6 +368,8 @@ class ModelRouter:
                                 provider=model.provider, error_kind=err.kind.value,
                                 message=err.message[:240], retryable=err.retryable)
                     last_error = err
+                    if fallback_record is not None:
+                        fallback_record["result"] = "failed"
                     if err.retryable and attempt_no <= retries_per_model:
                         # Exponential backoff with jitter: avoids retry storms
                         # when many failovers fire against the same provider.
@@ -353,7 +392,8 @@ class ModelRouter:
         report = self.exhaustion_report(
             user_id, tried=[a["model"] for a in decision.attempts if not a["ok"]],
             last=last_error)
-        bus.publish("model.exhausted", run_id, task=cap_req.label, **report)
+        bus.publish("model.exhausted", run_id, task=cap_req.label,
+                    fallbacks=decision.fallbacks, **report)
         if last_error is not None:
             # Callers branch on the provider's own error kind, so keep it and
             # carry the accumulated explanation alongside the message.

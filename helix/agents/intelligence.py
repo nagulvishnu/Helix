@@ -38,9 +38,13 @@ class RequirementAgent(Agent):
     def execute(self, ctx: AgentContext) -> AgentResult:
         ref_components = [c.type for rs in ctx.run.reference_specs for c in rs.components]
         payload = {"request": ctx.run.request, "reference_components": ref_components,
-                   "existing_components": (ctx.run.repo.helix_components if ctx.run.repo else [])}
+                   "existing_components": (ctx.run.repo.helix_components if ctx.run.repo else []),
+                   "conversation_context": list(ctx.run.conversation_context)}
         prompt = (
             f"Software request:\n\"\"\"{ctx.run.request}\"\"\"\n\n"
+            + (f"Earlier turns in this conversation (context only, not new requirements):\n"
+               + "\n".join(f"- {c[:400]}" for c in ctx.run.conversation_context) + "\n\n"
+               if ctx.run.conversation_context else "")
             + (f"A visual reference was analysed and appears to contain these components: "
                f"{', '.join(sorted(set(ref_components)))}.\n" if ref_components else "")
             + (f"The existing project already contains: "

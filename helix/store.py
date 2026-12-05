@@ -26,7 +26,7 @@ from typing import Any
 from .config import DB_PATH
 from .persistence import Persistence, get_persistence
 from .persistence import SqlitePersistence as SqlitePersistence  # re-export
-from .schemas import Artifact, Project, RunState
+from .schemas import Artifact, Conversation, Project, RunState
 
 #: Legacy per-thread connection cache. The default backend is constructed with
 #: *this* object so that clearing a cached connection here actually clears it in
@@ -73,6 +73,25 @@ def list_projects(owner_id: str | None = None) -> list[Project]:
 
 def delete_project(pid: str) -> None:
     _backend.delete_project(pid)
+
+
+# --------------------------------------------------------------------------- #
+# Conversations
+# --------------------------------------------------------------------------- #
+def save_conversation(c: Conversation) -> Conversation:
+    return _backend.save_conversation(c)
+
+
+def get_conversation(cid: str) -> Conversation | None:
+    return _backend.get_conversation(cid)
+
+
+def list_conversations(project_id: str, owner_id: str | None = None) -> list[Conversation]:
+    return _backend.list_conversations(project_id, owner_id)
+
+
+def delete_conversation(cid: str) -> None:
+    _backend.delete_conversation(cid)
 
 
 # --------------------------------------------------------------------------- #

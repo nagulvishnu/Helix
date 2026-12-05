@@ -8,8 +8,10 @@ it runs and what happens to its output.
 from __future__ import annotations
 
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from ..bus import bus
 from ..cancellation import RunCancelledError
@@ -21,6 +23,21 @@ from ..ratelimit import limiter as rate_limiter
 from ..schemas import (AgentActivity, Capability, CapabilityRequest, Finding, FileChange,
                        Project, RoutingDecision, RunState)
 from ..workspace.fs import Workspace
+
+
+#: The Orchestrator marks the run whose agent invocation is authorised. An
+#: agent may not be invoked inside another run's scope: this is what prevents a
+#: specialist from starting or joining unrelated development work on its own.
+_orchestration_scope: ContextVar[str | None] = ContextVar("helix_orchestration_scope", default=None)
+
+
+@contextmanager
+def orchestration_scope(run_id: str) -> Iterator[None]:
+    token = _orchestration_scope.set(run_id)
+    try:
+        yield
+    finally:
+        _orchestration_scope.reset(token)
 
 
 @dataclass
@@ -85,6 +102,13 @@ class Agent:
     capability: str = "generic"
     description: str = ""
     uses_model: bool = False
+    #: Structured contracts and orchestration metadata. Subclasses may narrow
+    #: these; the registry exposes them so the Orchestrator can select and
+    #: schedule work without knowing concrete agent classes.
+    input_contract: str = "AgentContext with a RunState and task extras"
+    output_contract: str = "AgentResult"
+    dependencies: tuple[str, ...] = ()
+    mutates_workspace: bool = False
 
     def capability_request(self, ctx: AgentContext) -> CapabilityRequest:
         return CapabilityRequest(needs={Capability.TEXT: 0.5}, label=self.capability)
@@ -95,6 +119,13 @@ class Agent:
     # -- instrumentation -------------------------------------------------- #
     def run(self, ctx: AgentContext) -> AgentResult:
         started = time.time()
+        # An agent invoked inside a different run's orchestration scope is
+        # refused: all specialist work must return to the Orchestrator that owns
+        # the run. Contexts built outside a live run (tests, tools) are allowed.
+        scope = _orchestration_scope.get()
+        if scope is not None and scope != getattr(getattr(ctx, "run", None), "id", None):
+            raise RuntimeError(
+                f"agent '{self.name}' may not be invoked outside run {scope}'s orchestration")
         # Cancellation is checked before any work begins, so an agent that
         # starts after a cancel never touches the workspace at all.
         ctx.check_cancelled("agent-start")

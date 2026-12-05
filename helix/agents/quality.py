@@ -197,7 +197,7 @@ class VerifierAgent(Agent):
         bus.publish("verification.ready", ctx.run.id, report=report.model_dump(mode="json"))
 
         md = _render_report_markdown(ctx, report)
-        art = put_artifact(md.encode(), "report", f"verification-{ctx.run.id}.md",
+        art = put_artifact(md.encode("utf-8"), "report", f"verification-{ctx.run.id}.md",
                            run_id=ctx.run.id, meta={"verdict": report.verdict})
         ctx.extras["report_artifact"] = art.id
         meta.summary = f"{report.verdict} (confidence {report.confidence:.2f})"

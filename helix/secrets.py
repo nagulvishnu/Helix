@@ -173,7 +173,10 @@ class SecretRegistry:
     def base_url(self, provider: str, default: str | None = None,
                  user_id: str | None = None) -> str | None:
         owned = self._lookup_principal(user_id, provider)
-        if owned is not None and owned.get("base_url"):
+        # A principal-scoped endpoint is only legitimate together with that
+        # principal's own key. Otherwise the adapter would send the *platform*
+        # key to a URL the caller chose.
+        if owned is not None and owned.get("api_key") and owned.get("base_url"):
             return owned["base_url"]
         return config.get_base_url(provider, default)
 
@@ -192,11 +195,15 @@ class SecretRegistry:
             err = config.validate_base_url(base_url)
             if err:
                 raise ValueError(err)
+            current = self._lookup_principal(user_id, provider) or {}
+            if not current.get("api_key") and api_key in (None, ""):
+                raise ValueError("a base_url requires your own api_key")
         with self._lock:
             entry = self._principal.setdefault(user_id, {}).setdefault(provider, {})
             if api_key is not None:
                 if api_key == "":
                     entry.pop("api_key", None)
+                    entry.pop("base_url", None)
                 else:
                     entry["api_key"] = api_key
             if base_url is not None:

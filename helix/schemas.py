@@ -19,6 +19,19 @@ def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:12]}"
 
 
+def stable_id(prefix: str, *parts: Any) -> str:
+    """A deterministic, stable identifier derived from its source facts.
+
+    Report requirement IDs must survive re-analysis of the same evidence so a
+    requirement can be tracked from the reference report through correction and
+    validation without an identity change.
+    """
+    import hashlib
+
+    raw = "|".join(str(p) for p in parts)
+    return f"{prefix}_{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:12]}"
+
+
 def now() -> float:
     return time.time()
 
@@ -140,6 +153,7 @@ class RoutingDecision(BaseModel):
     rationale: str = ""
     excluded: dict[str, str] = Field(default_factory=dict)
     attempts: list[dict[str, Any]] = Field(default_factory=list)
+    fallbacks: list[dict[str, Any]] = Field(default_factory=list)
     fell_back: bool = False
     created_at: float = Field(default_factory=now)
 
@@ -594,6 +608,19 @@ class RunState(BaseModel):
     # state that no longer exists and must not be read as proof of the current one.
     workspace_diverged: bool = False
 
+    # ---- CODRA evidence reports and central agent lifecycle ----------------
+    #: Conversation that initiated this run; its earlier user turns are carried
+    #: as context so a follow-up prompt stays in the same development thread.
+    conversation_id: str | None = None
+    conversation_context: list[str] = Field(default_factory=list)
+
+    reference_report: "ReferenceAnalysisReport | None" = None
+    output_report: "OutputAnalysisReport | None" = None
+    missing_piece_reports: list["MissingPieceReport"] = Field(default_factory=list)
+    agent_tasks: list["AgentTaskRecord"] = Field(default_factory=list)
+    corrections: list["CorrectionAssignment"] = Field(default_factory=list)
+    report_artifacts: dict[str, str] = Field(default_factory=dict)
+
     def open_findings(self) -> list[Finding]:
         # "fixing" counts as open: a repair was attempted but not yet re-verified by
         # observation, so it must not be able to satisfy the completion policy.
@@ -624,3 +651,206 @@ class Project(BaseModel):
     # may therefore checkpoint/reset; an adopted workspace is user code and is
     # never hard-reset.
     helix_owned: bool = True
+
+
+class ConversationMessage(BaseModel):
+    """One turn in a project-scoped development conversation."""
+
+    id: str = Field(default_factory=lambda: new_id("msg"))
+    role: Literal["user", "assistant"] = "user"
+    content: str = ""
+    at: float = Field(default_factory=now)
+    run_id: str | None = None
+    meta: dict[str, Any] = Field(default_factory=dict)
+
+
+class Conversation(BaseModel):
+    """A persisted conversation owned by one principal and tied to one project."""
+
+    id: str = Field(default_factory=lambda: new_id("conv"))
+    project_id: str
+    owner_id: str | None = None
+    title: str = "New conversation"
+    messages: list[ConversationMessage] = Field(default_factory=list)
+    created_at: float = Field(default_factory=now)
+    updated_at: float = Field(default_factory=now)
+
+
+# --------------------------------------------------------------------------- #
+# CODRA evidence reports and central agent lifecycle
+# --------------------------------------------------------------------------- #
+RequirementStatus = Literal["SATISFIED", "PARTIALLY_SATISFIED", "MISSING", "INCORRECT",
+                            "UNVERIFIABLE"]
+RequirementSource = Literal["explicit", "reference", "inferred", "visual", "behaviour"]
+RequirementKind = Literal["component", "layout", "colour", "typography", "asset", "interaction",
+                          "functional", "responsive", "content", "quality"]
+
+
+class AcceptanceCriterion(BaseModel):
+    id: str = Field(default_factory=lambda: new_id("ac"))
+    requirement_id: str = ""
+    description: str
+    measurable: bool = True
+    metric: str = ""
+    target: str = ""
+    source: RequirementSource = "inferred"
+
+
+class RequirementRecord(BaseModel):
+    """One tracked requirement with stable identity and traceable evidence."""
+
+    id: str
+    description: str
+    subject: str = ""
+    category: RequirementKind = "component"
+    source: RequirementSource = "inferred"
+    confidence: float = 0.5
+    evidence: list[dict[str, Any]] = Field(default_factory=list)
+    acceptance_criteria: list[AcceptanceCriterion] = Field(default_factory=list)
+    mandatory: bool = True
+    notes: str = ""
+
+
+class ReferenceAnalysisReport(BaseModel):
+    """Evidence-backed understanding of supplied reference materials."""
+
+    id: str = Field(default_factory=lambda: new_id("rar"))
+    run_id: str = ""
+    reference_artifact_id: str = ""
+    input_details: dict[str, Any] = Field(default_factory=dict)
+    analyzer: str = "cv"
+    overall_description: str = ""
+    structure: dict[str, Any] = Field(default_factory=dict)
+    components: list[dict[str, Any]] = Field(default_factory=list)
+    layout_measurements: list[dict[str, Any]] = Field(default_factory=list)
+    palette: list[str] = Field(default_factory=list)
+    accent: str | None = None
+    typography: dict[str, Any] = Field(default_factory=dict)
+    assets_and_effects: dict[str, Any] = Field(default_factory=dict)
+    responsive_observations: list[str] = Field(default_factory=list)
+    interaction_requirements: list[RequirementRecord] = Field(default_factory=list)
+    functional_requirements: list[RequirementRecord] = Field(default_factory=list)
+    explicit_instructions: list[RequirementRecord] = Field(default_factory=list)
+    inferred_requirements: list[RequirementRecord] = Field(default_factory=list)
+    requirements: list[RequirementRecord] = Field(default_factory=list)
+    ambiguities: list[str] = Field(default_factory=list)
+    confidence: float = 0.5
+    evidence: list[dict[str, Any]] = Field(default_factory=list)
+    created_at: float = Field(default_factory=now)
+
+    @staticmethod
+    def stable_id(*parts: Any) -> str:
+        return stable_id("req", *parts)
+
+
+class OutputAnalysisReport(BaseModel):
+    """What the generated application actually did, measured from a live run."""
+
+    id: str = Field(default_factory=lambda: new_id("oar"))
+    run_id: str = ""
+    iteration: int = 0
+    runtime: dict[str, Any] = Field(default_factory=dict)
+    screenshots: list[dict[str, Any]] = Field(default_factory=list)
+    viewports: dict[str, Any] = Field(default_factory=dict)
+    components: list[dict[str, Any]] = Field(default_factory=list)
+    computed_styles: list[dict[str, Any]] = Field(default_factory=list)
+    colours: list[str] = Field(default_factory=list)
+    typography: dict[str, Any] = Field(default_factory=dict)
+    layout_measurements: list[dict[str, Any]] = Field(default_factory=list)
+    responsive: list[dict[str, Any]] = Field(default_factory=list)
+    interactions: list[dict[str, Any]] = Field(default_factory=list)
+    console_errors: list[str] = Field(default_factory=list)
+    network_failures: list[str] = Field(default_factory=list)
+    accessibility: dict[str, Any] = Field(default_factory=dict)
+    tests: dict[str, Any] = Field(default_factory=dict)
+    comparison: dict[str, Any] = Field(default_factory=dict)
+    failure: dict[str, Any] = Field(default_factory=dict)
+    evidence: list[dict[str, Any]] = Field(default_factory=list)
+    unverified_properties: list[str] = Field(default_factory=list)
+    created_at: float = Field(default_factory=now)
+
+
+class RequirementAssessment(BaseModel):
+    """One requirement's requirement-by-requirement verdict."""
+
+    id: str = Field(default_factory=lambda: new_id("ass"))
+    requirement_id: str
+    reference_report_id: str = ""
+    output_report_id: str = ""
+    description: str = ""
+    expected: Any = None
+    actual: Any = None
+    status: RequirementStatus = "UNVERIFIABLE"
+    severity: Severity = "major"
+    confidence: float = 0.0
+    evidence: list[dict[str, Any]] = Field(default_factory=list)
+    difference: str = ""
+    recommended_correction: str = ""
+    recommended_capability: str | None = None
+    correction_acceptance: list[str] = Field(default_factory=list)
+
+
+class MissingPieceReport(BaseModel):
+    """Structured comparison of reference, output and original requirements."""
+
+    id: str = Field(default_factory=lambda: new_id("mpr"))
+    run_id: str = ""
+    iteration: int = 0
+    reference_report_id: str = ""
+    output_report_id: str = ""
+    assessments: list[RequirementAssessment] = Field(default_factory=list)
+    summary: dict[str, int] = Field(default_factory=dict)
+    unresolved: list[str] = Field(default_factory=list)
+    method: str = "deterministic"
+    evidence: list[dict[str, Any]] = Field(default_factory=list)
+    original_requirement_count: int = 0
+    aggregated_requirement_count: int = 0
+    aggregated_requirement_ids: dict[str, list[str]] = Field(default_factory=dict)
+    created_at: float = Field(default_factory=now)
+
+    def critical_unresolved(self) -> list[RequirementAssessment]:
+        return [a for a in self.assessments
+                if a.status in ("MISSING", "INCORRECT", "UNVERIFIABLE")
+                and a.severity in ("blocker", "major")]
+
+
+class AgentTaskRecord(BaseModel):
+    """Orchestrator-owned lifecycle record for one agent assignment."""
+
+    id: str = Field(default_factory=lambda: new_id("atask"))
+    run_id: str = ""
+    iteration: int = 0
+    plan_task_id: str = ""
+    capability: str = ""
+    agent: str = ""
+    status: str = "pending"
+    dependencies: list[str] = Field(default_factory=list)
+    attempts: int = 0
+    retries: int = 0
+    max_attempts: int = 2
+    error: str | None = None
+    result_summary: str = ""
+    started_at: float | None = None
+    finished_at: float | None = None
+    duration_ms: int = 0
+    artifacts: list[str] = Field(default_factory=list)
+    reassigned_from: str | None = None
+
+
+class CorrectionAssignment(BaseModel):
+    """A targeted correction dispatched by the Orchestrator."""
+
+    id: str = Field(default_factory=lambda: new_id("corr"))
+    run_id: str = ""
+    iteration: int = 0
+    requirement_id: str = ""
+    capability: str = ""
+    agent: str = ""
+    reason: str = ""
+    status: str = "assigned"
+    accepted: bool = False
+    artifacts: list[str] = Field(default_factory=list)
+    created_at: float = Field(default_factory=now)
+
+
+RunState.model_rebuild()

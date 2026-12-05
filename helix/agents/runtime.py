@@ -116,6 +116,10 @@ class BrowserObserverAgent(Agent):
                                  run_id=ctx.run.id, meta={"iteration": ctx.iteration,
                                                           "viewport": "mobile"})
             responsive["artifact"] = art_m.id
+            obs.a11y["responsive_artifact"] = art_m.id
+        # Keep the probe result on the observation itself so the Generated
+        # Output Analysis Report can be rebuilt from persisted run state alone.
+        obs.a11y["responsive"] = {k: v for k, v in responsive.items() if k != "screenshot"}
         ctx.extras["responsive"] = responsive
         bus.publish("observation.responsive", ctx.run.id, iteration=ctx.iteration, **{
             k: v for k, v in responsive.items()

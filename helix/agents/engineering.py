@@ -395,25 +395,32 @@ class DebuggerAgent(Agent):
     ]
 
     def execute(self, ctx: AgentContext) -> AgentResult:
-        evidence: str = ctx.extras.get("evidence", "")
+        evidence: str = str(ctx.extras.get("evidence", ""))
         stage: str = ctx.extras.get("stage", "runtime")
+        runtime_error = str(ctx.extras.get("runtime_error", ""))
+        runtime_status = ctx.extras.get("runtime_status") or {}
+        log_tail = [str(x) for x in (ctx.extras.get("log_tail") or [])]
+        artifacts = [str(x) for x in (ctx.extras.get("artifacts") or [])]
+        # Structured evidence is folded into the pattern scan without losing
+        # its original form in the returned diagnostic payload.
+        scan_text = "\n".join([evidence, runtime_error, *log_tail])
         diagnoses = []
         for pattern, kind, explanation, action in self.PATTERNS:
-            if re.search(pattern, evidence, re.I):
+            if re.search(pattern, scan_text, re.I):
                 diagnoses.append({"kind": kind, "explanation": explanation, "action": action,
                                   "matched": pattern})
         findings = [Finding(
             kind="runtime_error" if stage == "runtime" else "build_failure",
             severity="blocker",
             title=f"{stage.title()} failure: {d['kind'].replace('_', ' ')}",
-            detail=f"{d['explanation']} Evidence: {evidence[:300]}",
+            detail=f"{d['explanation']} Evidence: {scan_text[:300]}",
             fix_directive=d["action"], source="debugger", iteration=ctx.iteration)
             for d in diagnoses]
         if not diagnoses:
             findings.append(Finding(
                 kind="runtime_error" if stage == "runtime" else "build_failure",
                 severity="blocker", title=f"Unclassified {stage} failure",
-                detail=evidence[:500],
+                detail=scan_text[:500],
                 fix_directive="Inspect the runtime log; the failure did not match a known pattern.",
                 source="debugger", iteration=ctx.iteration))
         bus.publish("debug.diagnosis", ctx.run.id, stage=stage, diagnoses=diagnoses)
@@ -421,4 +428,8 @@ class DebuggerAgent(Agent):
             ok=True, deterministic=True, findings=findings,
             summary=(f"{len(diagnoses)} known failure pattern(s) matched"
                      if diagnoses else "failure did not match a known pattern"),
-            data={"counts": {"diagnoses": len(diagnoses)}})
+            data={"counts": {"diagnoses": len(diagnoses)},
+                  "diagnoses": diagnoses, "stage": stage,
+                  "runtime_error": runtime_error, "runtime_status": runtime_status,
+                  "log_tail": log_tail, "artifacts": artifacts,
+                  "evidence": scan_text[:2000]})

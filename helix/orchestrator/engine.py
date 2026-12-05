@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from ..agents import registry
-from ..agents.base import AgentContext, AgentResult
+from ..agents.base import AgentContext, AgentResult, orchestration_scope
 from ..bus import bus
 from ..cancellation import (RunCancelledError, mutations as mutation_freeze,
                             registry as cancellation_registry, terminal_guard)
@@ -44,8 +44,10 @@ from ..governance import governor
 from ..observe import browser
 from ..observability import info
 from ..orchestrator import policy
-from ..schemas import (Checkpoint, Phase, Project, RunState, RunStatus)
-from ..store import put_artifact, save_project, save_run
+from .tasks import AgentLifecycle, RECOVERY_CAPABILITIES, TaskGraph
+from ..schemas import (Checkpoint, CorrectionAssignment, Finding, MissingPieceReport,
+                       Phase, Project, RunState, RunStatus)
+from ..store import list_artifacts, put_artifact, save_project, save_run
 from ..workspace.fs import Workspace
 
 
@@ -165,14 +167,17 @@ class Orchestrator:
     # ------------------------------------------------------------------ #
     def create_run(self, project: Project, request: str, references: list[tuple[bytes, str]],
                    mode: str = "autonomous", max_iterations: int | None = None,
-                   user_id: str | None = None) -> RunState:
+                   user_id: str | None = None, conversation_id: str | None = None,
+                   conversation_context: list[str] | None = None) -> RunState:
         if not self.accepting:
             raise ShuttingDown("the platform is shutting down and is not accepting new runs")
         iterations = governor.clamp_iterations(
             max_iterations or settings.budgets.max_iterations)
         run = RunState(project_id=project.id, request=request.strip(), mode=mode,  # type: ignore[arg-type]
                        max_iterations=iterations,
-                       owner_id=user_id or project.owner_id)
+                       owner_id=user_id or project.owner_id,
+                       conversation_id=conversation_id,
+                       conversation_context=list(conversation_context or []))
         # Governance: admission control *before* anything is written, so a
         # refused run leaves no artifacts, tokens or in-memory state behind.
         governor.admit_run(run.owner_id or "", run.id, project.id, mode, iterations)
@@ -508,6 +513,29 @@ class Orchestrator:
         meta["label"] = label
         run.workspace_checkpoints.append(meta)
 
+    def _store_report(self, run: RunState, kind: str, markdown: str,
+                      name: str) -> str:
+        """Persist a report as a run artifact and index it by report kind."""
+        art = put_artifact(markdown.encode("utf-8"), "report",
+                           f"{name}-{run.id}-iter{run.iteration}.md",
+                           run_id=run.id, meta={"kind": kind, "iteration": run.iteration})
+        run.report_artifacts[kind] = art.id
+        run.report_artifacts[f"{kind}:iter:{run.iteration}"] = art.id
+        bus.publish("report.stored", run.id, kind=kind, artifact_id=art.id,
+                    iteration=run.iteration)
+        return art.id
+
+    def _persist_output_report(self, run: RunState, report: Any, markdown: str) -> str:
+        """Store an Output Analysis Report from either a healthy or failed run."""
+        run.output_report = report
+        artifact_id = self._store_report(run, "output", markdown, "output-analysis")
+        report.evidence.append({"kind": "artifact", "artifact_id": artifact_id,
+                                "description": "Stored human-readable output report"})
+        self.contexts[run.id].extras["output_report"] = report
+        bus.publish("output.report_ready", run.id, report_id=report.id,
+                    artifact_id=artifact_id, health=report.runtime.get("health"))
+        return artifact_id
+
     def rollback_to(self, run: RunState, checkpoint_id: str,
                      reason: str = "manual rollback") -> RollbackResult:
         """Restore a workspace to an earlier checkpoint and record the outcome.
@@ -575,10 +603,34 @@ class Orchestrator:
         return any(r.project_id == project_id and not self._is_terminal(r)
                    and r.id in self.contexts for r in self.runs.values())
 
-    async def _agent(self, run: RunState, capability: str, **extras: Any) -> AgentResult:
+    async def _agent(self, run: RunState, capability: str, *,
+                     max_attempts: int = 1, fallback_capability: str | None = None,
+                     **extras: Any) -> AgentResult:
+        """Dispatch one specialist through the central lifecycle ledger.
+
+        Every invocation is recorded: which capability was selected, which agent
+        performed it, prerequisites, attempts, retries, duration, failures and
+        produced artifacts. An agent is only ever invoked inside this run's
+        orchestration scope, so a specialist cannot start unrelated work.
+        """
         self._check_cancelled(run, f"before:{capability}")
         ctx = self.contexts[run.id]
         ctx.extras.update(extras)
+        lifecycle = AgentLifecycle(run)
+        graph = TaskGraph(run.agent_tasks)
+        allowed, reason = graph.prerequisite_status(
+            capability, recovery=capability in RECOVERY_CAPABILITIES)
+        if not allowed:
+            # A blocked task is distinct from a task that ran and failed, and
+            # from a task that legitimately had nothing to do.
+            record = lifecycle.register(capability)
+            record.status = "blocked"
+            record.error = reason
+            bus.publish("agent.blocked", run.id, capability=capability, reason=reason)
+            save_run(run)
+            return AgentResult(ok=False, error=reason,
+                               summary=f"{capability} blocked: {reason}")
+        record = lifecycle.register(capability, max_attempts=max_attempts)
         agent = registry.get(capability)
         # Hard execution-time ceiling (governance), enforced mid-iteration as
         # well as between iterations: autonomous mode does not exempt a run from
@@ -587,40 +639,135 @@ class Orchestrator:
         governor.check_run_execution_time(elapsed, run.id)
         remaining = settings.governance.max_execution_seconds_per_run - elapsed
         agent_timeout = min(self.AGENT_TIMEOUT_S, max(5.0, remaining + 15.0))
-        # Agent timeout: an agent must never wedge the loop forever. Model-backed
-        # agents already bound each inference; this bounds the agent as a whole.
-        #
-        # A timed-out agent cannot be killed (it runs on a worker thread), so the
-        # timeout freezes the workspace for this run and cancels it: the thread
-        # may finish, but it can no longer mutate anything. This closes the
-        # "orphaned agent keeps editing while the loop moves on" hole.
-        try:
-            result = await asyncio.wait_for(asyncio.to_thread(agent.run, ctx),
-                                            timeout=agent_timeout)
-        except RunCancelledError:
-            raise
-        except asyncio.TimeoutError:
-            run.errors.append({"stage": run.phase.value, "agent": capability,
-                               "error": f"TimeoutError: agent exceeded "
-                                        f"{int(agent_timeout)}s budget"})
-            bus.publish("agent.timeout", run.id, agent=agent.name,
-                        capability=capability, timeout_s=int(agent_timeout))
-            save_run(run)
-            # Freeze before signalling: the abandoned thread must not be able to
-            # touch the workspace in the gap, and signalling the token tears
-            # down its subprocess and browser session. The run itself ends
-            # FAILED — a timeout is the platform giving up, not an operator
-            # decision — and says why.
-            mutation_freeze.freeze(run.id, f"agent '{capability}' timed out")
-            cancellation_registry.token(run.id).cancel(
-                f"agent '{capability}' exceeded its time budget")
-            raise AgentTimeoutError(
-                f"agent '{capability}' timed out after {int(agent_timeout)}s")
+
+        result: AgentResult | None = None
+        started = time.time()
+        attempt = 0
+        while True:
+            attempt += 1
+            AgentLifecycle.start(record, agent.name)
+            try:
+                # The scope is copied into the worker thread by asyncio.to_thread.
+                with orchestration_scope(run.id):
+                    result = await asyncio.wait_for(
+                        asyncio.to_thread(agent.run, ctx), timeout=agent_timeout)
+                if result.ok:
+                    break
+                # Agent.run contains its own exception handling and returns a
+                # failed result rather than raising. Such a result is a retry
+                # candidate, not an automatic success.
+            except RunCancelledError:
+                raise
+            except asyncio.TimeoutError:
+                run.errors.append({"stage": run.phase.value, "agent": capability,
+                                   "error": f"TimeoutError: agent exceeded "
+                                            f"{int(agent_timeout)}s budget"})
+                bus.publish("agent.timeout", run.id, agent=agent.name,
+                            capability=capability, timeout_s=int(agent_timeout))
+                mutation_freeze.freeze(run.id, f"agent '{capability}' timed out")
+                cancellation_registry.token(run.id).cancel(
+                    f"agent '{capability}' exceeded its time budget")
+                save_run(run)
+                raise AgentTimeoutError(
+                    f"agent '{capability}' timed out after {int(agent_timeout)}s")
+            except Exception as exc:
+                result = AgentResult(ok=False, error=f"{type(exc).__name__}: {exc}")
+                bus.publish("agent.error", run.id, agent=agent.name,
+                            capability=capability, error=result.error)
+
+            retry = AgentLifecycle.fail(record, result.error or "agent returned failure",
+                                        duration_ms=int((time.time() - started) * 1000))
+            if not retry or attempt >= record.max_attempts:
+                break
+            bus.publish("agent.retry", run.id, capability=capability, attempt=attempt + 1,
+                        max_attempts=record.max_attempts)
+            if fallback_capability and fallback_capability in registry.AGENTS:
+                AgentLifecycle.reassign(record, fallback_capability)
+                capability = fallback_capability
+                agent = registry.get(capability)
+                bus.publish("agent.reassigned", run.id, capability=capability,
+                            previous=record.reassigned_from)
+
+        assert result is not None
+        duration = int((time.time() - started) * 1000)
+        artifacts = [a.path for a in result.changes]
+        if isinstance(result.data.get("report_id"), str):
+            artifacts.append(result.data["report_id"])
+        if result.ok:
+            AgentLifecycle.succeed(record, result.summary, artifacts, duration)
+            bus.publish("agent.lifecycle", run.id, capability=record.capability,
+                        status="succeeded", task_id=record.id, attempts=record.attempts,
+                        duration_ms=duration, artifacts=artifacts)
+        else:
+            bus.publish("agent.lifecycle", run.id, capability=record.capability,
+                        status="failed", task_id=record.id, attempts=record.attempts,
+                        error=result.error)
         self._check_cancelled(run, f"after:{capability}")
         if result.findings:
             self._merge_findings(run, result.findings)
         save_run(run)
         return result
+
+    async def assign_capability(self, run: RunState, capability: str,
+                                **extras: Any) -> AgentResult:
+        """Select an agent by capability and dispatch it under lifecycle control."""
+        if capability not in registry.AGENTS:
+            return AgentResult(ok=False, error=f"unknown capability '{capability}'")
+        graph = TaskGraph(run.agent_tasks)
+        allowed, reason = graph.prerequisite_status(
+            capability, recovery=capability in RECOVERY_CAPABILITIES)
+        if not allowed:
+            bus.publish("agent.blocked", run.id, capability=capability, reason=reason)
+            return AgentResult(ok=False, error=reason)
+        return await self._agent(run, capability, **extras)
+
+    async def dispatch_ready(self, run: RunState, capabilities: list[str],
+                             max_parallel: int = 1, **extras: Any) -> list[AgentResult]:
+        """Run independent, workspace-safe capabilities with bounded concurrency.
+
+        Mutating capabilities are always serialised; the default parallelism of
+        one keeps ordering deterministic. Callers may raise it for read-only work.
+        """
+        results: list[AgentResult] = []
+        mutations = [c for c in capabilities if c in
+                     ("coding", "editing", "debugging")]
+        reads = [c for c in capabilities if c not in mutations]
+        for capability in mutations:
+            results.append(await self.assign_capability(run, capability, **extras))
+        if max_parallel <= 1:
+            for capability in reads:
+                results.append(await self.assign_capability(run, capability, **extras))
+        else:
+            semaphore = asyncio.Semaphore(max_parallel)
+
+            async def one(cap: str) -> AgentResult:
+                async with semaphore:
+                    return await self.assign_capability(run, cap, **extras)
+
+            results.extend(await asyncio.gather(*(one(c) for c in reads)))
+        return results
+
+    async def execute_task_graph(self, run: RunState) -> int:
+        """Execute any remaining plan tasks in dependency order.
+
+        Tasks already completed by the fixed phase sequence are not repeated.
+        """
+        graph = TaskGraph.from_plan(run)
+        executed = 0
+        while True:
+            ready = [t for t in graph.ready() if t.capability not in
+                     {r.capability for r in run.agent_tasks if r.status == "succeeded"}]
+            if not ready:
+                break
+            for task in ready:
+                self._check_cancelled(run, "task_graph")
+                result = await self._agent(run, task.capability)
+                task.status = "succeeded" if result.ok else "failed"
+                task.error = result.error if not result.ok else None
+                executed += 1
+            if not graph.pending():
+                break
+        return executed
 
     def _merge_findings(self, run: RunState, findings: list[Any]) -> None:
         index = {(f.kind, f.component, f.title) for f in run.findings}
@@ -686,13 +833,27 @@ class Orchestrator:
     async def _run_and_observe(self, run: RunState, restart: bool) -> AgentResult:
         """Start the application, then observe, test and compare it.
 
-        Returns the runtime agent's result; when the application did not come up
-        nothing downstream is attempted (there is nothing to observe).
+        A failed runtime is still evidence: an Output Analysis Report is written
+        from the execution result and process information, with every property
+        that could not be observed listed explicitly. No browser artefacts are
+        fabricated.
         """
+        from ..analysis import build_output_report, render_output_markdown
+
         self._set_phase(run, Phase.RUN, "Starting the application")
         rt = await self._agent(run, "execution", restart=restart)
         if not rt.ok:
+            failure = {
+                "error": rt.error or "",
+                "summary": rt.summary or "",
+                "evidence": [rt.error or "execution agent returned failure",
+                             *[str(line) for line in run.runtime.log_tail[-5:]]],
+                "artifacts": [a.id for a in list_artifacts(run.id)][-10:],
+            }
+            out_report = build_output_report(run, failure=failure)
+            self._persist_output_report(run, out_report, render_output_markdown(out_report))
             return rt
+
         self._set_phase(run, Phase.OBSERVE, "Observing the rendered application")
         obs = await self._agent(run, "browser_observation")
         if obs.ok:
@@ -706,7 +867,77 @@ class Orchestrator:
         self._set_phase(run, Phase.COMPARE, "Comparing actual output with intent")
         if run.observations:
             await self._agent(run, "comparison")
+
+        # Rebuilt from fresh evidence every iteration; never reused from a prior one.
+        out_report = build_output_report(run)
+        self._persist_output_report(run, out_report, render_output_markdown(out_report))
         return rt
+
+    async def _run_missing_piece(self, run: RunState) -> MissingPieceReport | None:
+        """Invoke the dedicated analyst and turn its verdict into actionable work."""
+        result = await self.assign_capability(
+            run, "missing_piece_analysis",
+            reference_report=run.reference_report, output_report=run.output_report)
+        if not result.ok:
+            bus.publish("missing_piece.unavailable", run.id, error=result.error)
+            return None
+        report_obj = self.contexts[run.id].extras.get("missing_piece_report")
+        report: MissingPieceReport | None
+        if isinstance(report_obj, MissingPieceReport):
+            report = report_obj
+        elif isinstance(report_obj, dict):
+            report = MissingPieceReport.model_validate(report_obj)
+        else:
+            report = None
+        if report is None:
+            return None
+
+        run.missing_piece_reports.append(report)
+        art_id = self._store_report(run, "missing_piece",
+                                    result.data.get("markdown", ""), "missing-piece-analysis")
+        report.evidence = [{"kind": "artifact", "artifact_id": art_id,
+                            "description": "Stored human-readable missing-piece report"}]
+
+        # Close the loop on earlier corrections using fresh evidence.
+        resolved = {a.requirement_id for a in report.assessments if a.status == "SATISFIED"}
+        for prior in run.corrections:
+            if prior.requirement_id in resolved and not prior.accepted:
+                prior.accepted = True
+                prior.status = "verified"
+
+        for assessment in report.assessments:
+            if assessment.status == "SATISFIED":
+                continue
+            if assessment.status == "UNVERIFIABLE":
+                # Recorded for transparency, but not dispatched as a repair: an
+                # unmeasurable requirement cannot justify a blind file change.
+                continue
+            finding = Finding(
+                kind="missing_piece", severity=assessment.severity,
+                title=f"{assessment.requirement_id}: {assessment.description[:80]}",
+                detail=(assessment.difference or assessment.status)[:600],
+                component=None,
+                expected=assessment.expected, actual=assessment.actual,
+                evidence={"requirement_id": assessment.requirement_id,
+                          "assessment_id": assessment.id, "status": assessment.status,
+                          "reference_report_id": report.reference_report_id,
+                          "output_report_id": report.output_report_id},
+                fix_directive=assessment.recommended_correction,
+                source="missing_piece", iteration=run.iteration)
+            self._merge_findings(run, [finding])
+            run.corrections.append(CorrectionAssignment(
+                run_id=run.id, iteration=run.iteration,
+                requirement_id=assessment.requirement_id,
+                capability=assessment.recommended_capability or "editing",
+                agent=registry.get(assessment.recommended_capability or "editing").name,
+                reason=f"{assessment.status}: {assessment.difference[:200]}",
+                status="assigned"))
+
+        bus.publish("missing_piece.ready", run.id, report_id=report.id,
+                    artifact_id=art_id, iteration=run.iteration,
+                    summary=report.summary, unresolved=len(report.unresolved))
+        save_run(run)
+        return report
 
     async def _auto_rollback(self, run: RunState, pre: Any, spec_before: Any,
                              reasons: list[str]) -> bool:
@@ -775,6 +1006,20 @@ class Orchestrator:
         req = await self._agent(run, "requirements")
         if not req.ok:
             raise RuntimeError(f"requirement extraction failed: {req.error}")
+
+        # A single evidence-backed Reference Analysis Report is produced in both
+        # modes (in reference-free mode it is built from the text requirements).
+        from ..analysis import build_reference_report, render_reference_markdown
+
+        ref_report = build_reference_report(run)
+        run.reference_report = ref_report
+        ref_art = self._store_report(run, "reference",
+                                     render_reference_markdown(ref_report), "reference-analysis")
+        ref_report.evidence.append({"kind": "artifact", "artifact_id": ref_art,
+                                    "description": "Stored human-readable reference report"})
+        self.contexts[run.id].extras["reference_report"] = ref_report
+        bus.publish("reference.report_ready", run.id, report_id=ref_report.id,
+                    requirements=len(ref_report.requirements), artifact_id=ref_art)
 
         self._set_phase(run, Phase.ARCHITECTURE, "Composing the product specification")
         arch = await self._agent(run, "architecture")
@@ -888,14 +1133,32 @@ class Orchestrator:
             elif not rt.ok:
                 self._set_phase(run, Phase.FAILED if run.iteration >= run.max_iterations
                                 else Phase.REPAIR, "Runtime failure — diagnosing")
-                await self._agent(run, "debugging", stage="runtime",
-                                  evidence=(rt.error or "") + " " +
-                                             " | ".join(run.runtime.log_tail[-5:]))
+                diagnostics = {
+                    "stage": "runtime",
+                    "evidence": " ".join([rt.error or "",
+                                          *[str(x) for x in run.runtime.log_tail[-5:]]]).strip(),
+                    "runtime_error": rt.error or "",
+                    "runtime_status": run.runtime.model_dump(mode="json"),
+                    "log_tail": [str(x) for x in run.runtime.log_tail[-10:]],
+                    "artifacts": [a.id for a in list_artifacts(run.id)][-10:],
+                }
+                await self._agent(run, "debugging", **diagnostics)
+                # Failure evidence must still flow through requirement analysis.
+                await self._run_missing_piece(run)
                 if run.iteration >= run.max_iterations:
                     run.status = RunStatus.FAILED
+                    run.last_policy_decision = "fail"
+                    run.last_policy_reason = (
+                        f"Application never became healthy: {rt.error or 'unknown runtime failure'}")
+                    bus.publish("policy.decision", run.id, decision="fail",
+                                reason=run.last_policy_reason, detail={},
+                                iteration=run.iteration)
                     self._set_phase(run, Phase.FAILED, "Application never became healthy")
                     break
                 continue
+
+            # requirement-by-requirement analysis before the completion decision
+            await self._run_missing_piece(run)
 
             # decide
             self._set_phase(run, Phase.EVALUATE,
@@ -989,12 +1252,15 @@ class Orchestrator:
         open_f = run.open_findings()
         blockers = [f for f in open_f if f.severity == "blocker"]
         majors = [f for f in open_f if f.severity == "major"]
+        critical_requirements = (run.missing_piece_reports[-1].critical_unresolved()
+                                 if run.missing_piece_reports else [])
         if (run.last_policy_decision == "complete"
                 and run.verification is not None
                 and run.verification.verdict in ("verified", "partial")
                 and tests is not None and tests.failed == 0
                 and run.runtime.health == "healthy"
-                and not blockers and not majors):
+                and not blockers and not majors
+                and not critical_requirements):
             return []
         reasons = []
         if run.last_policy_decision != "complete":
@@ -1007,6 +1273,8 @@ class Orchestrator:
             reasons.append(f"runtime={run.runtime.health}")
         if blockers or majors:
             reasons.append(f"open_blockers={len(blockers)}/majors={len(majors)}")
+        if critical_requirements:
+            reasons.append(f"unresolved_critical_requirements={len(critical_requirements)}")
         return reasons
 
     # ------------------------------------------------------------------ #

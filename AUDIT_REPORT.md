@@ -11,7 +11,7 @@
 
 **Project:** Helix — AI-native, multi-agent software engineering platform
 **Audited:** 3 October 2026
-**Scope:** entire repository at `Desktop\helix\helix` (56 Python files / 9,513 lines + ~1,150 lines vanilla JS frontend + 97-test suite)
+**Scope:** entire repository at `Desktop\FinalYearProject` (56 Python files / 9,513 lines + ~1,150 lines vanilla JS frontend + 97-test suite)
 **Method:** full source review of every module, execution of the test suite, static-analysis artifact review (pyright), and live in-process verification of exploitability claims (injection proofs, allowlist probes, isolation probes). No files outside this report were modified.
 
 ---

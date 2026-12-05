@@ -25,16 +25,55 @@ from ..schemas import RuntimeStatus
 from .commands import validate
 
 
-def free_port(start: int, end: int) -> int:
+MAX_PORT_ATTEMPTS = 8
+
+#: A connection reset/refused while a server is still starting is transient.
+TRANSIENT_PROBE_ERRORS = (
+    getattr(httpx, "RemoteProtocolError", Exception),
+    getattr(httpx, "ConnectError", Exception),
+    getattr(httpx, "ConnectTimeout", Exception),
+    getattr(httpx, "ReadTimeout", Exception),
+    getattr(httpx, "WriteTimeout", Exception),
+    getattr(httpx, "PoolTimeout", Exception),
+)
+
+ADDRESS_IN_USE_MARKERS = ("address already in use", "eaddrinuse", "winerror 10048",
+                          "errno 10048", "[errno 10048]", "10048")
+
+
+def reserve_port(start: int, end: int) -> tuple[socket.socket, int]:
+    """Bind a port and return the still-open socket to close before launch.
+
+    Holding the socket between selection and launch removes most of the
+    check/use gap; the bounded retry in ``RuntimeManager.ensure`` handles the
+    remaining race where another process claims the port immediately after it
+    is released.
+    """
+    last_error: OSError | None = None
     for port in range(start, end):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                s.bind(("127.0.0.1", port))
-                return port
-            except OSError:
-                continue
-    raise RuntimeError("no free port available for the application runtime")
+        # No SO_REUSEADDR: on Windows it can allow a second bind to the same
+        # port, which would defeat collision detection.
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", port))
+            return s, port
+        except OSError as exc:
+            last_error = exc
+            s.close()
+    raise RuntimeError("no free port available for the application runtime"
+                       + (f": {last_error}" if last_error else ""))
+
+
+def free_port(start: int, end: int) -> int:
+    """Backward-compatible helper; callers that need reservation use reserve_port."""
+    sock, port = reserve_port(start, end)
+    sock.close()
+    return port
+
+
+def address_in_use_text(detail: str) -> bool:
+    low = (detail or "").lower()
+    return any(marker in low for marker in ADDRESS_IN_USE_MARKERS)
 
 
 class AppProcess:
@@ -47,6 +86,7 @@ class AppProcess:
         self.logs: deque[str] = deque(maxlen=400)
         self.started_at: float | None = None
         self._reader: threading.Thread | None = None
+        self.probe_errors: list[str] = []
 
     # -- lifecycle -------------------------------------------------------- #
     def start(self, run_id: str | None = None) -> None:
@@ -83,12 +123,14 @@ class AppProcess:
                      cancel: threading.Event | None = None) -> tuple[bool, str]:
         deadline = time.time() + timeout
         last = "no response"
+        transient = 0
         while time.time() < deadline:
             if cancel is not None and cancel.is_set():
                 self.stop()
                 return False, "cancelled while waiting for the application to become healthy"
             if self.proc and self.proc.poll() is not None:
-                return False, f"process exited with code {self.proc.returncode}: " + " | ".join(list(self.logs)[-5:])
+                return False, (f"process exited with code {self.proc.returncode}: "
+                               + " | ".join(list(self.logs)[-5:]))
             try:
                 r = httpx.get(f"http://127.0.0.1:{self.port}{path}", timeout=2.5)
                 # A 4xx (notably 404 from a bare static server or an error
@@ -96,10 +138,25 @@ class AppProcess:
                 if r.status_code < 400:
                     return True, f"HTTP {r.status_code} in {int(r.elapsed.total_seconds() * 1000)}ms"
                 last = f"HTTP {r.status_code}"
+                transient = 0
+            except TRANSIENT_PROBE_ERRORS as exc:
+                # A reset/refused connection during startup is not a permanent
+                # verdict. Retry with bounded exponential backoff until the
+                # existing startup deadline is reached.
+                transient += 1
+                last = f"transient:{type(exc).__name__}"
+                self.probe_errors.append(last)
+                time.sleep(min(0.4 * (2 ** min(transient, 4)), 2.0))
+                continue
             except Exception as exc:
                 last = type(exc).__name__
+                self.probe_errors.append(last)
             time.sleep(0.4)
         return False, f"health probe failed: {last}"
+
+    def address_in_use(self, detail: str = "") -> bool:
+        text = " ".join([detail, *list(self.logs)[-10:]])
+        return address_in_use_text(text)
 
     def alive(self) -> bool:
         return bool(self.proc and self.proc.poll() is None)
@@ -196,18 +253,43 @@ class RuntimeManager:
                 app = None
             if app:
                 app.stop()
-            port = free_port(*settings.preview_port_range)
-            command = self.command_for(root, repo_run_command, port)
-            app = AppProcess(project_id, root, command, port)
-            self.apps[project_id] = app
-            try:
-                app.start(run_id)
-            except Exception as exc:
-                return app, False, str(exc)
-            healthy, detail = app.wait_healthy(cancel=cancel)
-            bus.publish("runtime.started" if healthy else "runtime.failed", run_id,
-                        port=port, command=command, detail=detail)
-            return app, healthy, detail
+            last_detail = "no port attempted"
+            for _attempt in range(MAX_PORT_ATTEMPTS):
+                if cancel is not None and cancel.is_set():
+                    return self.apps.get(project_id) or AppProcess(project_id, root, "", 0), \
+                        False, "cancelled while reserving a runtime port"
+                sock, port = reserve_port(*settings.preview_port_range)
+                try:
+                    command = self.command_for(root, repo_run_command, port)
+                    app = AppProcess(project_id, root, command, port)
+                    self.apps[project_id] = app
+                finally:
+                    sock.close()   # the child cannot inherit the reserved socket
+                try:
+                    app.start(run_id)
+                except Exception as exc:
+                    last_detail = str(exc)
+                    continue
+                if app.address_in_use():
+                    app.stop()
+                    last_detail = "address already in use"
+                    bus.publish("runtime.port_collision", run_id, port=port,
+                                attempt=_attempt + 1)
+                    continue
+                healthy, detail = app.wait_healthy(cancel=cancel)
+                if not healthy and app.address_in_use(detail):
+                    app.stop()
+                    last_detail = detail
+                    bus.publish("runtime.port_collision", run_id, port=port,
+                                attempt=_attempt + 1)
+                    continue
+                bus.publish("runtime.started" if healthy else "runtime.failed", run_id,
+                            port=port, command=command, detail=detail)
+                return app, healthy, detail
+            detail = (f"runtime startup failed after {MAX_PORT_ATTEMPTS} bounded port "
+                      f"attempts: {last_detail}")
+            bus.publish("runtime.failed", run_id, port=None, detail=detail)
+            return app, False, detail
 
     def get(self, project_id: str) -> AppProcess | None:
         return self.apps.get(project_id)

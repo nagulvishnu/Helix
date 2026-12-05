@@ -1,6 +1,6 @@
 /* Pure render functions: (run, state) -> HTML string. No fetching happens here. */
 const Views = (() => {
-  const { esc, clock, ago, dur, pct, num, bytes, titleCase, modelTag, bar, diffHtml, markdown } = UI;
+  const { $, esc, clock, ago, dur, pct, num, bytes, titleCase, modelTag, bar, diffHtml, markdown } = UI;
 
   const PHASES = [
     ['intake', 'Intake'], ['reference_analysis', 'Reference'], ['requirements', 'Requirements'],
@@ -534,6 +534,271 @@ const Views = (() => {
     ].join('');
   }
 
+  /* ─────────────────── CODRA evidence and orchestration ─────────────── */
+  function reports(run, state) {
+    const ref = run.reference_report;
+    const out = run.output_report;
+    const missing = (run.missing_piece_reports || []);
+    const latest = missing.length ? missing[missing.length - 1] : null;
+    const reqRows = (ref && ref.requirements || []).map((r) =>
+      `<tr><td class="mono tiny">${esc(r.id)}</td><td>${esc(r.category)}</td>
+       <td>${esc(r.source)}</td><td>${esc(r.subject)}</td><td>${num(r.confidence, 2)}</td>
+       <td>${esc(r.description)}</td></tr>`).join('');
+    const assRows = (latest && latest.assessments || []).map((a) =>
+      `<tr><td class="mono tiny">${esc(a.requirement_id)}</td>
+       <td><span class="chip ${a.status === 'SATISFIED' ? 'ok' : 'bad'}">${esc(a.status)}</span></td>
+       <td>${esc(a.severity)}</td><td>${num(a.confidence, 2)}</td>
+       <td>${esc(a.difference || '—')}</td><td>${esc(a.recommended_correction || '—')}</td></tr>`).join('');
+    const artifacts = Object.entries(run.report_artifacts || {})
+      .map(([k, v]) => `<li><b>${esc(k)}</b> — <span class="mono tiny">${esc(v)}</span></li>`).join('');
+    return `
+      <div class="card"><h3>Reference Analysis Report</h3>
+        ${ref ? `<p>${esc(ref.overall_description || '—')}</p>
+          <p class="muted small">${esc(ref.id)} · ${(ref.requirements || []).length} tracked requirement(s)
+          · analyzer ${esc(ref.analyzer)} · confidence ${num(ref.confidence, 2)}</p>
+          <table><thead><tr><th>ID</th><th>Category</th><th>Source</th><th>Subject</th>
+          <th>Conf.</th><th>Requirement</th></tr></thead><tbody>${reqRows}</tbody></table>`
+          : '<p class="muted">No reference report has been generated yet.</p>'}
+      </div>
+      <div class="card"><h3>Generated Output Analysis Report</h3>
+        ${out ? `<p class="small">Runtime <b>${esc(out.runtime && out.runtime.health)}</b>
+          · ${(out.components || []).length} DOM component(s)
+          · ${(out.console_errors || []).length} console error(s)
+          · ${out.tests ? `${out.tests.passed}✓ ${out.tests.failed}✗` : 'no tests'}</p>
+          <p class="muted small">${esc(out.id)} · iteration ${out.iteration}
+          · screenshots ${(out.screenshots || []).length}</p>
+          <p class="muted small">Unverified: ${esc((out.unverified_properties || []).join(', '))}</p>`
+          : '<p class="muted">No output report has been generated yet.</p>'}
+      </div>
+      <div class="card"><h3>Missing-Piece Analysis Report</h3>
+        ${latest ? `<p class="small">${esc(latest.id)} · method ${esc(latest.method)}
+          · ${(latest.assessments || []).length} assessment(s)</p>
+          <table><thead><tr><th>Requirement</th><th>Status</th><th>Severity</th><th>Conf.</th>
+          <th>Difference</th><th>Recommended correction</th></tr></thead>
+          <tbody>${assRows}</tbody></table>`
+          : '<p class="muted">No missing-piece analysis has run yet.</p>'}
+      </div>
+      <div class="card"><h3>Report artifacts</h3><ul>${artifacts || '<li class="muted">none</li>'}</ul></div>`;
+  }
+
+  function agents(run, state) {
+    const rows = (run.agent_tasks || []).map((t) =>
+      `<tr><td class="mono tiny">${esc(t.id)}</td><td>${esc(t.capability)}</td>
+       <td>${esc(t.agent)}</td><td><span class="chip">${esc(t.status)}</span></td>
+       <td>${t.attempts || 0}/${t.max_attempts || 1}</td>
+       <td>${esc(t.dependencies || [])}</td><td>${dur(t.duration_ms || 0)}</td>
+       <td>${esc(t.error || t.result_summary || '')}</td></tr>`).join('');
+    const fb = [];
+    for (const d of (run.routing_log || [])) {
+      for (const f of (d.fallbacks || [])) {
+        fb.push(`<li><b>${esc(f.level)}</b>: ${esc(f.from_provider)}/${esc(f.from_model)}
+          (${esc(f.failure_category)}) → ${esc(f.to_provider)}/${esc(f.to_model)}
+          — ${esc(f.result)}</li>`);
+      }
+    }
+    return `<div class="card"><h3>Orchestrator agent lifecycle</h3>
+        <table><thead><tr><th>Task</th><th>Capability</th><th>Agent</th><th>Status</th>
+        <th>Attempts</th><th>Dependencies</th><th>Duration</th><th>Detail</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="8" class="muted">No agent has been dispatched yet.</td></tr>'}</tbody></table>
+      </div>
+      <div class="card"><h3>Model routing and fallback history</h3>
+        <p class="small">${(run.routing_log || []).length} routing decision(s)</p>
+        <ul>${fb.join('') || '<li class="muted">No fallback was required.</li>'}</ul>
+      </div>`;
+  }
+
+  function corrections(run, state) {
+    const rows = (run.corrections || []).map((c) =>
+      `<tr><td class="mono tiny">${esc(c.requirement_id)}</td><td>${c.iteration}</td>
+       <td>${esc(c.capability)}</td><td>${esc(c.agent)}</td>
+       <td><span class="chip ${c.accepted ? 'ok' : ''}">${esc(c.status)}</span></td>
+       <td>${esc(c.reason || '')}</td></tr>`).join('');
+    return `<div class="card"><h3>Targeted correction assignments</h3>
+      <p class="muted small">Each assignment is produced by the Missing-Piece Analysing Agent
+      and dispatched by the Orchestrator with only the relevant requirement evidence.</p>
+      <table><thead><tr><th>Requirement</th><th>Iteration</th><th>Capability</th><th>Agent</th>
+      <th>Status</th><th>Reason</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="6" class="muted">No corrections have been assigned.</td></tr>'}</tbody></table>
+    </div>`;
+  }
+
+  /* ─────────────── CODRA workspace: sidebar, chat, preview ─────────────── */
+  const VIEWPORTS = { desktop: [1440, 900], tablet: [834, 1112], mobile: [390, 844] };
+  const STATES = { queued: 'skipped', running: 'passed', paused: 'major', waiting: 'major',
+                   completed: 'passed', failed: 'failed', cancelled: 'skipped', idle: 'skipped' };
+
+  function statePill(run) {
+    const s = !run ? 'idle'
+      : (run.status === 'paused' || run.phase === 'awaiting_approval') ? 'waiting'
+        : run.status || 'idle';
+    const label = s === 'idle' ? 'No run' : titleCase(s);
+    const extra = run && run.iteration ? ` · iter ${run.iteration}/${run.max_iterations}` : '';
+    return `<span class="pill ${STATES[s] || 'skipped'}">${esc(label)}${esc(extra)}</span>`;
+  }
+
+  function projectRows(projects, state) {
+    if (!projects.length) return `<div class="placeholder">No projects yet. Create one to begin.</div>`;
+    return projects.map((p) => `<div class="project-row ${p.id === state.projectId ? 'active' : ''}"
+        data-project="${esc(p.id)}" tabindex="0" title="${esc(p.name)}">
+        <span class="name">${esc(p.name)}</span>
+        <span class="sub">${esc(ago(p.updated_at))}</span>
+        <span class="row-actions">
+          <button class="icon-btn tiny" data-project-rename="${esc(p.id)}" title="Rename" aria-label="Rename project">✎</button>
+          <button class="icon-btn tiny" data-project-delete="${esc(p.id)}" title="Delete" aria-label="Delete project">×</button>
+        </span></div>`).join('');
+  }
+
+  function conversationRows(convs, state) {
+    if (!convs.length) return `<div class="placeholder">No conversations in this project yet.
+      Send a message to start one.</div>`;
+    const query = (state.search || '').toLowerCase();
+    const filtered = query ? convs.filter((c) => c.title.toLowerCase().includes(query)
+      || (c.messages || []).some((m) => m.content.toLowerCase().includes(query))) : convs;
+    if (!filtered.length) return `<div class="placeholder">No conversations match “${esc(state.search)}”.</div>`;
+    let lastDay = '', html = '';
+    for (const c of filtered) {
+      const day = new Date(c.created_at * 1000).toDateString();
+      if (day !== lastDay) { html += `<div class="date-group">${esc(day)}</div>`; lastDay = day; }
+      html += `<div class="conversation-row ${c.id === state.conversationId ? 'active' : ''}"
+        data-conversation="${esc(c.id)}" tabindex="0" title="${esc(c.title)}">
+        <span class="name">${esc(c.title)}</span>
+        <span class="sub">${esc(ago(c.updated_at))}</span>
+        <span class="row-actions">
+          <button class="icon-btn tiny" data-conv-rename="${esc(c.id)}" title="Rename" aria-label="Rename conversation">✎</button>
+          <button class="icon-btn tiny" data-conv-delete="${esc(c.id)}" title="Delete" aria-label="Delete conversation">×</button>
+        </span></div>`;
+    }
+    return html;
+  }
+
+  function chatHead(state) {
+    const run = state.run;
+    const p = state.project;
+    const conv = state.conversation;
+    const pending = (run && run.checkpoints || []).find((c) => !c.answered);
+    return `<div class="title">${esc(conv ? conv.title : 'New conversation')}
+      <div class="muted tiny">${esc(p ? p.name : 'No project selected')}</div></div>
+      ${statePill(run)}
+      ${run && run.status === 'running' ? '<button class="btn danger tiny" id="btn-cancel">Stop</button>' : ''}
+      ${pending ? `<button class="btn tiny" data-answer="approve" data-checkpoint="${esc(pending.id)}">Approve</button>
+        <button class="btn ghost tiny" data-answer="reject" data-checkpoint="${esc(pending.id)}">Reject</button>` : ''}`;
+  }
+
+  function chatMessages(state) {
+    if (state.loadingMessages) return '<div class="skeleton" style="width:70%"></div>'
+      + '<div class="skeleton" style="width:45%"></div><div class="skeleton" style="width:80%"></div>';
+    const msgs = state.conversation ? (state.conversation.messages || []) : [];
+    if (!msgs.length) {
+      const starter = [
+        'Build a dark analytics dashboard with a sidebar and a revenue chart',
+        'Create a landing page for a fictional product with a hero and pricing',
+        'Build a task manager with filters and a recent activity feed',
+      ];
+      return `<div class="welcome"><div class="logo" aria-hidden="true">⬡</div>
+        <h1>What should CODRA build?</h1>
+        <p class="muted">Describe the software you need. Attach a screenshot or mockup if you have one —
+        CODRA will analyse it, coordinate specialist agents, build the application and verify the result.</p>
+        <div class="suggestions">${starter.map((s) =>
+          `<button class="suggestion" data-suggest="${esc(s)}">${esc(s)}</button>`).join('')}</div></div>`;
+    }
+    const visible = state.showAllMessages ? msgs : msgs.slice(-200);
+    const earlier = msgs.length > 200 && !state.showAllMessages
+      ? `<button class="btn ghost tiny" id="btn-earlier">Show ${msgs.length - 200} earlier messages</button>` : '';
+    return earlier + visible.map((m) => {
+      const who = m.role === 'user' ? 'you' : 'CODRA';
+      const body = m.role === 'user' ? esc(m.content) : markdown(m.content);
+      return `<div class="msg ${m.role === 'user' ? 'user' : 'codra'}">
+        <div class="avatar">${m.role === 'user' ? 'U' : 'C'}</div>
+        <div class="bubble">${body}<div class="meta">${esc(who)} · ${esc(clock(m.at))}${m.run_id ? ` · run ${esc(m.run_id)}` : ''}</div></div>
+      </div>`;
+    }).join('');
+  }
+
+  function activityList(state) {
+    const tasks = state.run ? (state.run.agent_tasks || []) : [];
+    $('#activity-count').textContent = String(tasks.length);
+    $('#activity-title').textContent = `Agent activity · ${tasks.length} task(s)`;
+    if (!tasks.length) return '<div class="placeholder">No agent activity yet.</div>';
+    return tasks.slice().reverse().map((t) => `<div class="act-row">
+      <span title="${esc(t.capability)}">${esc(t.agent || t.capability)}</span>
+      <span>${esc(t.result_summary || t.error || t.status)}</span>
+      <span class="mono tiny">${esc(t.status)} · ${t.attempts || 0}× · ${dur(t.duration_ms || 0)}</span>
+    </div>`).join('');
+  }
+
+  function preview(run, state) {
+    const vp = state.viewport || 'desktop';
+    const [w, h] = VIEWPORTS[vp] || VIEWPORTS.desktop;
+    const scale = state.previewScale || 0.3;
+    const iframe = `<iframe src="${esc(state.previewSrc || (run && run.preview))}?t=${state.previewNonce}"
+      title="Application preview" sandbox="allow-scripts" referrerpolicy="no-referrer"
+      style="width:${w}px;height:${h}px;transform:scale(${scale})"></iframe>`;
+    if (run && run.preview) {
+      return `<div class="frame-wrap ${state.stalePreview ? 'stale' : ''}"
+        style="height:${Math.round(h * scale) + 20}px">${iframe}</div>`;
+    }
+    if (state.lastGood && state.lastGood.artifact) {
+      return `<div class="version-chip">Last verified output — run ${esc(state.lastGood.run_id)},
+        iteration ${state.lastGood.iteration} · current run has no live preview</div>
+        <div class="frame-wrap"><img src="${API.artifact(state.lastGood.artifact)}"
+          alt="Last verified application" style="max-width:100%"></div>`;
+    }
+    if (!run) return '<div class="placeholder">Start a build to see the generated application here.</div>';
+    return `<div class="placeholder">${run.status === 'failed'
+      ? 'Application execution failed. See the Errors tab for evidence.'
+      : 'Application is starting…'}</div>`;
+  }
+
+  function inspect(run, state) {
+    const tab = state.inspectTab || 'preview';
+    if (tab === 'preview') return preview(run, state);
+    if (!run) return '<div class="placeholder">Select a run to inspect its output.</div>';
+    if (tab === 'files') {
+      const files = (run.changes || []).map((c) => `<div class="act-row"><span>${esc(c.path)}</span>
+        <span>${esc(c.action)} +${c.added_lines || 0}/-${c.removed_lines || 0}</span>
+        <span class="mono tiny">${dur(0)}</span></div>`).join('');
+      return files || '<div class="placeholder">No generated files recorded yet.</div>';
+    }
+    if (tab === 'shots') {
+      const shots = (run.artifacts || []).filter((a) => a.kind === 'screenshot');
+      return shots.length ? shots.slice().reverse().map((a) => `<div class="shot">
+        <img src="${API.artifact(a.id)}" alt="${esc(a.filename)}" loading="lazy">
+        <div class="cap"><span>${esc(a.meta?.viewport || '')} · ${esc(a.filename)}</span></div></div>`).join('')
+        : '<div class="placeholder">No screenshots captured for this run.</div>';
+    }
+    if (tab === 'reports') {
+      const out = run.output_report;
+      const ref = run.reference_report;
+      const v = run.verification;
+      return `<div class="card"><h3>Reference analysis</h3>
+        <p class="muted small">${esc(ref ? `${ref.requirements.length} requirement(s) · ${ref.analyzer}` : 'not generated')}</p></div>
+        <div class="card"><h3>Output analysis</h3>
+        <p class="muted small">${esc(out ? `runtime ${out.runtime.health} · ${out.screenshots.length} screenshot(s)` : 'not generated')}</p></div>
+        <div class="card"><h3>Verification: ${esc(v ? v.verdict : 'pending')}</h3>
+        ${state.reportMd ? markdown(state.reportMd) : '<p class="muted">No verification report yet.</p>'}</div>`;
+    }
+    if (tab === 'missing') {
+      const rep = (run.missing_piece_reports || []).slice(-1)[0];
+      if (!rep) return '<div class="placeholder">No missing-piece analysis yet.</div>';
+      return `<div class="muted small">${esc(rep.id)} · ${esc(rep.method)}
+        · original ${rep.original_requirement_count} / assessed ${rep.aggregated_requirement_count}</div>
+        <table class="data"><tr><th>requirement</th><th>status</th><th>why</th><th>capability</th></tr>
+        ${(rep.assessments || []).map((a) => `<tr><td class="mono tiny">${esc(a.requirement_id)}</td>
+          <td><span class="pill ${a.status === 'SATISFIED' ? 'passed' : 'failed'}">${esc(a.status)}</span></td>
+          <td>${esc(a.difference || '')}</td><td>${esc(a.recommended_capability || '')}</td></tr>`).join('')}</table>`;
+    }
+    const errs = [
+      ...(run.errors || []).map((e) => `${e.stage || ''}: ${e.error || ''}`),
+      ...(run.runtime && run.runtime.log_tail || []),
+      ...((run.output_report && run.output_report.console_errors) || []),
+    ];
+    return errs.length ? `<div class="card"><h3>Runtime errors</h3>
+      <pre class="diff">${esc(errs.join('\n'))}</pre></div>`
+      : '<div class="placeholder">No runtime errors recorded.</div>';
+  }
+
   return { projectRow, runRow, runHeader, pipeline, activity, plan, findings, files,
-           observation, tests, models, report, evidence, qualityBars, PHASES };
+           observation, tests, models, report, evidence, qualityBars, PHASES,
+           reports, agents, corrections, statePill, projectRows, conversationRows,
+           chatHead, chatMessages, activityList, preview, inspect };
 })();

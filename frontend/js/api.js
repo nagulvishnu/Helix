@@ -100,6 +100,7 @@ const API = (() => {
     projects:      () => req('/api/projects'),
     project:       (id) => req(`/api/projects/${id}`),
     createProject: (body) => json('/api/projects', body),
+    renameProject: (id, name) => json(`/api/projects/${id}`, { name }, 'PATCH'),
     deleteProject: (id) => req(`/api/projects/${id}`, { method: 'DELETE' }),
     file:          (id, path) => req(`/api/projects/${id}/file?path=${encodeURIComponent(path)}`),
     runtime:       (id, action) => json(`/api/projects/${id}/runtime/${action}`),
@@ -115,15 +116,49 @@ const API = (() => {
     rollback:      (runId, cpId, reason) =>
                       json(`/api/runs/${runId}/rollback/${cpId}`, { reason }),
 
-    createRun(projectId, { request, mode, maxIterations, files }) {
+    createRun(projectId, { request, mode, maxIterations, files, conversationId }) {
       const fd = new FormData();
       fd.append('request', request);
       fd.append('mode', mode);
       fd.append('max_iterations', String(maxIterations));
+      if (conversationId) fd.append('conversation_id', conversationId);
       (files || []).forEach((f) => fd.append('references', f, f.name));
       return req(`/api/projects/${projectId}/runs`, { method: 'POST', body: fd });
     },
 
+    conversations:        (projectId) => req(`/api/projects/${projectId}/conversations`),
+    createConversation:   (projectId, title) =>
+                            json(`/api/projects/${projectId}/conversations`, { title }),
+    conversation:         (id) => req(`/api/conversations/${id}`),
+    renameConversation:   (id, title) =>
+                            json(`/api/conversations/${id}`, { title }, 'PATCH'),
+    deleteConversation:   (id) => req(`/api/conversations/${id}`, { method: 'DELETE' }),
+    addMessage:           (id, role, content, meta) =>
+                            json(`/api/conversations/${id}/messages`, { role, content, meta }),
+
     artifact,
+
+    /* ── IDE workspace file operations ── */
+    listFiles:    (id) => req(`/api/projects/${id}/files`),
+    writeFile:    (id, body) => json(`/api/projects/${id}/file`, body),
+    deleteFile:   (id, body) => req(`/api/projects/${id}/file`, { method: 'DELETE', body: JSON.stringify(body || {}), headers: { 'content-type': 'application/json' } }),
+    renameFile:   (id, body) => json(`/api/projects/${id}/file/rename`, body),
+    copyFile:     (id, body) => json(`/api/projects/${id}/file/copy`, body),
+    mkdir:        (id, body) => json(`/api/projects/${id}/file/mkdir`, body),
+
+    /* ── AI coding assistant ── */
+    aiChat:       (id, body) => json(`/api/projects/${id}/ai/chat`, body),
+    aiDiff:       (id, body) => json(`/api/projects/${id}/ai/diff`, body),
+    acceptDiff:   (id, body) => json(`/api/projects/${id}/ai/diff/accept`, body),
+    rejectDiff:   (id, body) => json(`/api/projects/${id}/ai/diff/reject`, body),
+
+    /* ── Integrated terminal ── */
+    terminalExec: (id, body) => json(`/api/projects/${id}/terminal/exec`, body),
+    terminalStop: (id, body) => json(`/api/projects/${id}/terminal/stop`, body || {}),
+
+    /* ── SSE / preview ticket helpers ── */
+    getToken,
+    streamUrl,
+    previewSrc,
   };
 })();
